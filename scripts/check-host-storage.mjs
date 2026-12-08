@@ -6,7 +6,8 @@ const arm = JSON.parse(readFileSync(0, 'utf8'));
 const { variables } = arm;
 const resources = Object.values(arm.resources);
 const accountFor = (index) => `variables('hostApps')[${index}]`;
-assert.equal(new Set(variables.hostApps).size, 2);
+assert.deepEqual(variables.hostApps, ['server', 'gate']);
+assert.deepEqual(variables.otaContainers, ['manifests', 'assets', 'journal']);
 const accounts = resources.filter((r) => r.type === 'Microsoft.Storage/storageAccounts');
 assert(
   accounts.some(
@@ -52,5 +53,5 @@ assert.match(
   /resourceId\('Microsoft.Web\/sites', format\('func-\{0\}-\{1\}'/,
 );
 console.log(
-  'Compiled ARM scopes: origin and deploy cannot write gate host storage, and gate cannot write origin host storage',
+  'Compiled ARM scopes: separate origin and gate host storage; deploy writes only the origin package',
 );

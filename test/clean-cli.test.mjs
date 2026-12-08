@@ -108,7 +108,7 @@ test('publisher CLIs run through a symlink with sibling checkouts and no tools i
   );
   assert.equal(JSON.parse(entry.toString()).keyid, keyid);
 
-  for (const command of ['approve', 'sign', 'publish']) {
+  for (const command of ['sign', 'publish']) {
     const result = spawnSync(process.execPath, [join(tools, `publisher/${command}.mjs`)], {
       cwd: app,
       env,

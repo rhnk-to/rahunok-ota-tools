@@ -11,6 +11,7 @@ import { readFile, writeFile } from 'node:fs/promises';
 import { join, resolve, sep } from 'node:path';
 import { parseArgs } from 'node:util';
 
+import { RequestRevokedError, assertActiveRequests } from '../lib/ado-request.mjs';
 import { BlobClient, BlobConditionError } from '../lib/blob.mjs';
 import {
   CONTAINERS,
@@ -23,6 +24,8 @@ import {
 import { assertLaterThanJournal, writeJournal } from '../lib/journal.mjs';
 import { POINTER_SCHEMA, parsePointer } from '../lib/pointer.mjs';
 import { keyFor, loadRegistry } from '../lib/registry.mjs';
+import { verifyRepublish } from '../lib/republish.mjs';
+import { consumeRequest } from '../lib/request-ledger.mjs';
 import {
   manifestFromDescriptor,
   rollbackDirective,
@@ -32,7 +35,7 @@ import { parseSigned } from '../lib/signed.mjs';
 import { md5Hex, sha256Base64Url, sha256Hex } from '../lib/signing.mjs';
 import { STORAGE_RESOURCE, azCliToken } from '../lib/tokens.mjs';
 import { Refusal, environmentArg, requiredEnv, runCli } from './cli.mjs';
-import { readApproval, readDescriptor, verifyJobInputs } from './common.mjs';
+import { readDescriptor, verifyJobInputs } from './common.mjs';
 
 /**
  * @typedef {Pick<BlobClient, 'getBuffer' | 'put' | 'list'>} BlobRW
@@ -70,22 +73,15 @@ export async function publish({
 }) {
   const config = registry.environments[environment];
   const { descriptor, sha256: descriptorSha256 } = await readDescriptor(descriptorPath);
-  const { approval, sha256: approvalSha256 } = await readApproval(
-    blob,
-    environment,
-    requiredEnv('BUILD_BUILDID', env),
-    Number(requiredEnv('SYSTEM_STAGEATTEMPT', env)),
-  );
-  await verifyJobInputs({
-    environment,
-    descriptor,
-    descriptorSha256,
-    approval,
-    blob,
-    ado: config.ado,
-    env,
-    fetchImpl,
-  });
+  const { request, reader, buildId, prepareJobId, releaseStageAttempt, appSha, appRef, toolsSha } =
+    await verifyJobInputs({
+      environment,
+      descriptor,
+      descriptorSha256,
+      ado: config.ado,
+      env,
+      fetchImpl,
+    });
 
   // ── артефакт Sign ──────────────────────────────────────────────────────────
   const signed = parseSigned(JSON.parse(await readFile(join(signedDir, 'signed.json'), 'utf8')));
@@ -96,6 +92,9 @@ export async function publish({
     platform: descriptor.platform,
   };
   const { key } = keyFor(registry, environment, triple, now().getTime());
+  if (request.keyid !== key.keyid || descriptor.certificateSha256 !== key.certificateSha256)
+    throw new Refusal('committed key or descriptor certificate does not match the registry');
+  await verifyRepublish(reader, descriptor);
   const kind = descriptor.operation === 'rollback-embedded' ? 'directive' : 'manifest';
   /** @type {string[]} */
   const mismatch = [];
@@ -111,13 +110,13 @@ export async function publish({
   same('keyid', signed.keyid, key.keyid);
   same('vaultKeyId', signed.vaultKeyId, key.vaultKeyId);
   same('descriptorSha256', signed.descriptorSha256, descriptorSha256);
-  same('approvalSha256', signed.approvalSha256, approvalSha256);
-  same('buildId', signed.buildId, approval.buildId);
-  same('prepareJobId', signed.prepareJobId, approval.prepareJobId);
-  same('releaseStageAttempt', signed.releaseStageAttempt, approval.releaseStageAttempt);
+  same('requestSerial', signed.requestSerial, request.serial);
+  same('buildId', signed.buildId, buildId);
+  same('prepareJobId', signed.prepareJobId, prepareJobId);
+  same('releaseStageAttempt', signed.releaseStageAttempt, releaseStageAttempt);
   same('responseSha256', signed.responseSha256, sha256Hex(response));
   if (mismatch.length)
-    throw new Refusal('Sign artifact does not match the approved inputs', mismatch);
+    throw new Refusal('Sign artifact does not match the release inputs', mismatch);
 
   const { partBody } = verifySignedResponse({
     body: response,
@@ -137,8 +136,10 @@ export async function publish({
         })
       : rollbackDirective(signed.time);
   if (!partBody.equals(Buffer.from(JSON.stringify(expected), 'utf8'))) {
-    throw new Refusal('signed JSON differs from the one derived from the approved descriptor');
+    throw new Refusal('signed JSON differs from the one derived from the verified descriptor');
   }
+
+  await assertActiveRequests(reader, environment, { [descriptor.platform]: request });
 
   // ── payload: пересчёт хэшей до любой записи ────────────────────────────────
   /** @type {{ hash: string, contentType: string, bytes: Buffer }[]} */
@@ -239,15 +240,14 @@ export async function publish({
     operationId: signed.operationId,
     responseSha256: signed.responseSha256,
     descriptorSha256,
-    approvalSha256,
-    buildId: approval.buildId,
-    prepareJobId: approval.prepareJobId,
+    requestSerial: request.serial,
+    buildId,
+    prepareJobId,
     publishJobId: requiredEnv('SYSTEM_JOBID', env),
-    releaseStageAttempt: approval.releaseStageAttempt,
-    appRef: approval.appRef,
-    appSha: approval.appSha,
-    toolsSha: approval.toolsSha,
-    approvedBy: approval.approvedBy,
+    releaseStageAttempt,
+    appRef,
+    appSha,
+    toolsSha,
     previous: previousPointer
       ? {
           id: previousPointer.id,
@@ -264,8 +264,22 @@ export async function publish({
   };
   await localJournal({ ...journalBase, status: 'intent' });
   await writeJournal(blob, triple, signed.time, signed.id, 'intent', journalBase);
+  await consumeRequest(blob, triple, request.serial, journalBase);
 
   const pointerBytes = Buffer.from(`${JSON.stringify(pointer, null, 2)}\n`);
+  // Narrow the revocation window: read HEAD again after the ledger write, immediately before CAS.
+  try {
+    await assertActiveRequests(reader, environment, { [descriptor.platform]: request });
+  } catch (error) {
+    const outcome = {
+      ...journalBase,
+      status: error instanceof RequestRevokedError ? 'revoked' : 'indeterminate-check',
+      finishedAt: now().toISOString(),
+    };
+    await localJournal(outcome);
+    await writeJournal(blob, triple, signed.time, signed.id, 'outcome', outcome);
+    throw error;
+  }
   try {
     await blob.put(
       CONTAINERS.manifests,

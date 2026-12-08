@@ -1,7 +1,7 @@
 {
   "name": "rahunok-ota",
   "private": true,
-  "description": "Signed Expo Updates origin (Azure Functions), publisher scripts and gate for Rahunok",
+  "description": "Signed Expo Updates origin (Azure Functions) and publisher scripts for Rahunok",
   "type": "module",
   "engines": {
     "node": ">=22"

@@ -1,6 +1,6 @@
 # Деплой Function раздачи OTA (tools repo, отдельный пайплайн ota-origin-deploy).
 # Учётка — ota-<env>-deploy: Website Contributor на сайт раздачи и запись в его контейнер
-# пакетов; ни sign, ни записи OTA-данных, ни gate (gate разворачивает владелец).
+# пакетов; ни sign, ни записи OTA-данных.
 # Код раздачи не может подделать подпись: ключа и права sign у него нет.
 name: ota-origin-$(Date:yyyyMMdd)$(Rev:.r)
 

@@ -11,20 +11,7 @@
         "appRepository": "rhnk-to/rahunok-rn",
         "toolsRepository": "rhnk-to/rahunok-ota-tools",
         "githubConnectionId": "c5567e3b-5972-4458-a5ad-927c0e6e9271",
-        "callerSha256": "15ccc27f47806c1043c8ca2a30a6dfa9da4edf588bcdd0c24d6a3a1c199adaa6",
-        "approverIds": [
-          "545ab5d9-2334-6924-b2cf-7d14b0aac41e"
-        ],
-        "approvalChecks": [
-          {
-            "resourceId": "5d051414-e765-48be-aca9-48e3461305f2",
-            "checkId": 15
-          },
-          {
-            "resourceId": "d073813b-c0b2-445f-877e-8bd0f70bf898",
-            "checkId": 18
-          }
-        ]
+        "callerSha256": "73a1ca63c96c1a6c0f4683ca885b52785312f554159301bace0d213c85679d16"
       }
     },
     "production": {
@@ -37,9 +24,7 @@
         "appRepository": "rhnk-to/rahunok-rn",
         "toolsRepository": "rhnk-to/rahunok-ota-tools",
         "githubConnectionId": "",
-        "callerSha256": "",
-        "approverIds": [],
-        "approvalChecks": []
+        "callerSha256": ""
       }
     }
   },
