@@ -28,5 +28,32 @@
       }
     }
   },
-  "keys": []
+  "keys": [
+    {
+      "environment": "staging",
+      "channel": "preview",
+      "runtimeVersion": "1d9839db7ca2f387c316c671c44b9b9defb0233c",
+      "platform": "ios",
+      "keyid": "preview-ios-l1",
+      "vaultKeyId": "https://kv-rhnkota-stg.vault.azure.net/keys/ota-preview-ios-l1/8595b8fa51f8456d90943014336edc48",
+      "certificate": "certs/preview-ios-l1.crt",
+      "certificateSha256": "aaebad2453a2150477e90de907376170f150625b1a230c40d127d0e4db387b92",
+      "spkiSha256": "90664f45547fb95a62e0838897ab89766b39cc93d3c9a39b8efa637473a8149f",
+      "notAfter": "2031-12-08T10:38:57.000Z",
+      "nativeArtifact": "ios-release run 152 (ios-20261208.1), build 1"
+    },
+    {
+      "environment": "staging",
+      "channel": "preview",
+      "runtimeVersion": "218202cb885e342e9a68e5f3c604ca5da0549cec",
+      "platform": "android",
+      "keyid": "preview-android-l1",
+      "vaultKeyId": "https://kv-rhnkota-stg.vault.azure.net/keys/ota-preview-android-l1/8969af0275b34b1c89ab4af6a425f0b5",
+      "certificate": "certs/preview-android-l1.crt",
+      "certificateSha256": "3cd847f32550faa43b7a7663ba80178338c58f899ea258182bb88b9961b3075b",
+      "spkiSha256": "e2fe5cb7925b4b41a9feb309adaea072543cc03c1bc3d305c02fc55080f72f79",
+      "notAfter": "2031-12-08T10:39:07.000Z",
+      "nativeArtifact": "android-release run 153 (android-20261208.1), APK versionCode 1"
+    }
+  ]
 }
