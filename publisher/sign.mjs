@@ -1,6 +1,6 @@
 // @ts-check
 // Sign — первый job стадии Release. Получает только `sign` на ключ своей среды и чтение
-// approvals/journal. Не скачивает payload, не запускает npm ci, не исполняет артефакт.
+// journal. Не скачивает payload, не запускает npm ci, не исполняет артефакт.
 // Строит ответ сам из проверенного дескриптора и реестра, подписывает, проверяет.
 //
 //   node publisher/sign.mjs --environment staging --registry registry/registry.json \
@@ -13,10 +13,13 @@ import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { parseArgs } from 'node:util';
 
+import { assertActiveRequests } from '../lib/ado-request.mjs';
 import { BlobClient } from '../lib/blob.mjs';
 import { ENVIRONMENTS } from '../lib/contract.mjs';
 import { assertLaterThanJournal } from '../lib/journal.mjs';
 import { keyFor, loadRegistry } from '../lib/registry.mjs';
+import { verifyRepublish } from '../lib/republish.mjs';
+import { latestRequestSerial } from '../lib/request-ledger.mjs';
 import {
   buildSignedResponse,
   manifestFromDescriptor,
@@ -26,8 +29,8 @@ import {
 import { SIGNED_SCHEMA } from '../lib/signed.mjs';
 import { keyVaultSigner, localSigner, sha256Hex } from '../lib/signing.mjs';
 import { STORAGE_RESOURCE, VAULT_RESOURCE, azCliToken } from '../lib/tokens.mjs';
-import { Refusal, environmentArg, requiredEnv, runCli } from './cli.mjs';
-import { checkExpoClient, readApproval, readDescriptor, verifyJobInputs } from './common.mjs';
+import { Refusal, environmentArg, runCli } from './cli.mjs';
+import { checkExpoClient, readDescriptor, verifyJobInputs } from './common.mjs';
 
 /**
  * @param {{
@@ -35,7 +38,7 @@ import { checkExpoClient, readApproval, readDescriptor, verifyJobInputs } from '
  *   registry: import('../lib/registry.mjs').Registry,
  *   descriptorPath: string,
  *   outDir: string,
- *   blob: Pick<BlobClient, 'getBuffer' | 'list'>,
+ *   blob: Pick<BlobClient, 'list'>,
  *   makeSigner: (key: import('../lib/registry.mjs').LoadedKey) => import('../lib/signing.mjs').Signer,
  *   env?: NodeJS.ProcessEnv,
  *   fetchImpl?: typeof fetch,
@@ -57,19 +60,11 @@ export async function sign({
 }) {
   const config = registry.environments[environment];
   const { descriptor, sha256: descriptorSha256 } = await readDescriptor(descriptorPath);
-  const { approval, sha256: approvalSha256 } = await readApproval(
-    blob,
-    environment,
-    requiredEnv('BUILD_BUILDID', env),
-    Number(requiredEnv('SYSTEM_STAGEATTEMPT', env)),
-  );
-  await verifyJobInputs({
+  const { request, reader, buildId, prepareJobId, releaseStageAttempt } = await verifyJobInputs({
     environment,
     descriptor,
     descriptorSha256,
-    approval,
     ado: config.ado,
-    blob,
     env,
     fetchImpl,
   });
@@ -80,6 +75,7 @@ export async function sign({
     platform: descriptor.platform,
   };
   const { key, warnings } = keyFor(registry, environment, triple, now().getTime());
+  if (request.keyid !== key.keyid) throw new Refusal('committed keyid does not match the registry');
   for (const warning of warnings) log(`##vso[task.logissue type=warning]${warning}`);
   if (descriptor.certificateSha256 !== key.certificateSha256) {
     throw new Refusal(
@@ -95,6 +91,15 @@ export async function sign({
     if (errors.length) throw new Refusal('public config of the export is not trusted', errors);
   }
 
+  const latest = await latestRequestSerial(blob, triple);
+  if (request.serial <= latest) {
+    log(
+      `Skipping ${triple.platform}: request serial ${request.serial} already consumed or superseded (${latest})`,
+    );
+    return null;
+  }
+  await verifyRepublish(reader, descriptor);
+
   const time = now().toISOString();
   await assertLaterThanJournal(blob, triple, time);
 
@@ -104,6 +109,7 @@ export async function sign({
     kind === 'manifest'
       ? manifestFromDescriptor(descriptor, { id, createdAt: time, origin: config.origin })
       : rollbackDirective(time);
+  await assertActiveRequests(reader, environment, { [descriptor.platform]: request });
   const signed = await buildSignedResponse({
     kind,
     json,
@@ -126,10 +132,10 @@ export async function sign({
     partSha256: sha256Hex(signed.partBody),
     operationId: randomUUID(),
     descriptorSha256,
-    approvalSha256,
-    buildId: approval.buildId,
-    prepareJobId: approval.prepareJobId,
-    releaseStageAttempt: approval.releaseStageAttempt,
+    requestSerial: request.serial,
+    buildId,
+    prepareJobId,
+    releaseStageAttempt,
   };
   await mkdir(outDir, { recursive: true });
   await writeFile(join(outDir, 'response.multipart'), signed.body, { flag: 'wx' });

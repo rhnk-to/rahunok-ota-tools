@@ -1,21 +1,8 @@
 // @ts-check
-// Внешний gate (Invoke Azure Function check, асинхронный режим) на sign/write connections
-// среды. До выдачи credential сверяет подтверждение текущей попытки Release с прогоном:
-// repo/ref/version self и tools, разрешённый владельцем tools SHA, успешный Prepare из
-// timeline. Решение — TaskCompleted в ADO. Без доступа к OTA-записи и Key Vault.
-
-import {
-  adoReader,
-  fetchJobArtifact,
-  verifyCaller,
-  verifyManualApprovals,
-} from '../../lib/ado-evidence.mjs';
-import { compareApprovalWithDescriptor, parseApproval } from '../../lib/approval.mjs';
-import { CONTAINERS, approvalBlobName } from '../../lib/contract.mjs';
-import { parseDescriptor } from '../../lib/descriptor.mjs';
-import { RELEASE_STAGE, fetchRunContext, verifyRunProvenance } from '../../lib/provenance.mjs';
-import { verifyRepublish } from '../../lib/republish.mjs';
-import { sha256Hex } from '../../lib/signing.mjs';
+// External WIF admission; independent of the release YAML and the selected tools commit.
+import { adoReader, verifyCaller } from '../../lib/ado-evidence.mjs';
+import { assertActiveRequests, readAppRequests } from '../../lib/ado-request.mjs';
+import { verifyRun } from '../../lib/provenance.mjs';
 
 /**
  * @typedef {{
@@ -101,56 +88,46 @@ export function validateCheck(value, policy) {
 }
 
 /**
- * @param {{
- *   request: CheckRequest,
- *   policy: GatePolicy,
- *   blob: Pick<import('../../lib/blob.mjs').BlobClient, 'getBuffer'>,
- *   fetchImpl?: typeof fetch,
- * }} input
- * @returns {Promise<string[]>} причины отказа; пусто — разрешить
+ * @param {{ request: CheckRequest, policy: GatePolicy, fetchImpl?: typeof fetch }} input
  */
-export async function evaluateCheck({ request, policy, blob, fetchImpl = fetch }) {
-  if (!policy.ado.pipelineId || !policy.allowedToolsShas.length)
-    return ['gate policy is not enabled'];
-  const { run, timeline } = await fetchRunContext({
-    policy: policy.ado,
-    buildId: request.buildId,
-    token: request.authToken,
-    fetchImpl,
-  });
-  const release = timeline.find(
-    (r) => r.type === 'Stage' && (r.identifier ?? r.name ?? '').toLowerCase() === RELEASE_STAGE,
-  );
-  if (!release?.attempt) return ['release stage attempt is unknown'];
-  const name = approvalBlobName(policy.environment, request.buildId, release.attempt);
-  const found = await blob.getBuffer(CONTAINERS.approvals, name);
-  if (!found) return [`no owner approval for this Release attempt (${name})`];
-  let approval;
-  try {
-    approval = parseApproval(JSON.parse(found.body.toString('utf8')));
-  } catch (error) {
-    return [`approval record is invalid: ${error instanceof Error ? error.message : error}`];
-  }
-  if (approval.environment !== policy.environment) return ['approval is for another environment'];
-  const reasons = verifyRunProvenance({
-    policy: policy.ado,
-    approval,
-    run,
-    timeline,
-    allowedToolsShas: policy.allowedToolsShas,
-  });
-  if (reasons.length) return reasons;
+export async function evaluateCheck({ request, policy, fetchImpl = fetch }) {
+  if (
+    !Number.isSafeInteger(policy.ado.pipelineId) ||
+    policy.ado.pipelineId < 1 ||
+    !policy.allowedToolsShas.length
+  )
+    throw new Error('gate policy is not enabled');
   const ado = adoReader(policy.ado, request.authToken, fetchImpl);
-  await verifyCaller(ado, run, approval.appSha);
-  await verifyManualApprovals(ado, approval, timeline, request.planId);
-  const bytes = await fetchJobArtifact(ado, approval.buildId, approval.prepareJobId, 'descriptor');
-  const digest = sha256Hex(bytes);
-  if (digest !== approval.descriptorSha256)
-    return ['ADO descriptor artifact digest differs from the approval'];
-  const descriptor = parseDescriptor(JSON.parse(bytes.toString('utf8')));
-  const errors = compareApprovalWithDescriptor(approval, descriptor, digest);
-  if (!errors.length) await verifyRepublish(ado, run, descriptor, blob);
-  return errors;
+  const { buildId } = request;
+  const build =
+    /** @type {{ id?: number, definition?: { id?: number }, orchestrationPlan?: { planId?: string }, reason?: string, sourceBranch?: string, sourceVersion?: string }} */ (
+      await ado.get(`build/builds/${buildId}?api-version=7.1`).then((r) => r.json())
+    );
+  if (
+    String(build.id) !== buildId ||
+    build.definition?.id !== policy.ado.pipelineId ||
+    build.orchestrationPlan?.planId !== request.planId
+  ) {
+    throw new Error('ADO build does not belong to the allowed pipeline and callback plan');
+  }
+  if (build.reason !== 'individualCI' && build.reason !== 'batchedCI') {
+    throw new Error('WIF requires a CI-triggered build');
+  }
+  const run = /** @type {import('../../lib/provenance.mjs').AdoRun} */ (
+    await ado
+      .get(`pipelines/${policy.ado.pipelineId}/runs/${buildId}?api-version=7.1`)
+      .then((r) => r.json())
+  );
+  const { appRef, appSha, toolsSha } = verifyRun(policy.ado, run, policy.environment, buildId);
+  if (build.sourceBranch !== appRef || build.sourceVersion !== appSha)
+    throw new Error('ADO build source does not match the environment branch and app commit');
+  if (!policy.allowedToolsShas.includes(toolsSha))
+    throw new Error('tools SHA is not in the owner allowlist');
+  await verifyCaller(ado, run, appSha, policy.environment);
+  const selected = await readAppRequests(ado, policy.environment, appSha);
+  if (!Object.keys(selected).length) throw new Error('no OTA platform selected in the run commit');
+  // ADO checks service connections for the entire Release stage, not one platform job.
+  await assertActiveRequests(ado, policy.environment, selected);
 }
 
 /**
@@ -165,6 +142,7 @@ export async function postDecision(request, result, fetchImpl = fetch) {
     `/plans/${request.planId}/events?api-version=2.0-preview.1`;
   const response = await fetchImpl(url, {
     method: 'POST',
+    redirect: 'error',
     headers: { authorization: `Bearer ${request.authToken}`, 'content-type': 'application/json' },
     body: JSON.stringify({
       name: 'TaskCompleted',

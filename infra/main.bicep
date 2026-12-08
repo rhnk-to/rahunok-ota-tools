@@ -1,5 +1,5 @@
-// Собственный OTA-origin одной среды (staging | production): Function раздачи, gate для
-// ADO checks, приватный Blob, Key Vault для неэкспортируемых ключей и RBAC.
+// Собственный OTA-origin одной среды: раздача, внешний WIF gate,
+// приватный Blob, Key Vault для неэкспортируемых ключей и RBAC.
 // Проект: docs/deploy/ota-self-hosted-design.md; порядок развёртывания — ota-self-hosted-runbook.md.
 // Ключи и сертификаты Key Vault шаблон НЕ создаёт (data plane, решение владельца).
 targetScope = 'resourceGroup'
@@ -15,35 +15,29 @@ param prefix string = 'rhnkota'
 @description('Каналы, которые обслуживает origin этой среды.')
 param channels string = environment == 'production' ? 'production' : 'preview'
 
-// ── ADO (для gate) ──────────────────────────────────────────────────────────
+// ── Независимая политика ADO gate ───────────────────────────────────────────
 param adoOrganizationUrl string = 'https://dev.azure.com/rakhunok/'
 param adoProject string = 'rahunok-rn'
 @description('GUID проекта ADO (System.TeamProjectId).')
 param adoProjectId string
-@description('ID пайплайна ota-signed; 0 — ещё не создан (gate отклоняет всё).')
+@description('ID signed OTA определения этой среды; 0 закрывает допуск.')
 param adoPipelineId int = 0
 param appRepository string = 'rhnk-to/rahunok-rn'
-param toolsRepository string
+param toolsRepository string = 'rhnk-to/rahunok-ota-tools'
 @description('Разрешённые SHA tools repo через запятую — политика владельца, вне app YAML.')
 param allowedToolsShas string = ''
-@description('ADO GitHub service endpoint (read-only source file lookup for private app repo).')
+@description('ADO GitHub service endpoint для чтения исходников приложения.')
 param githubConnectionId string = ''
-@description('SHA-256 of the reviewed app pipeline caller, read at the exact app SHA.')
+@description('SHA-256 точных байтов проверенного app caller YAML.')
 param callerSha256 string = ''
-@description('ADO IdentityRef IDs (not Entra object IDs) allowed to approve releases.')
-param adoApproverIds array = []
-@description('Exactly two {resourceId, checkId} pairs for the Pre-check approvals on sign and write.')
-param adoApprovalChecks array = []
 
-// ── Учётные записи (object ID сервисных принципалов WIF connections и владельцев) ──
-@description('SP service connection ota-<env>-sign: только sign на ключи, чтение approvals и journal.')
+// ── Учётные записи (object ID сервисных принципалов WIF connections) ──
+@description('SP service connection ota-<env>-sign: только sign на ключи, чтение journal.')
 param signPrincipalId string
 @description('SP service connection ota-<env>-write: запись manifests/assets/journal без delete.')
 param publishPrincipalId string
-@description('SP service connection ota-<env>-deploy: деплой пакета раздачи, без доступа к OTA-данным и gate.')
+@description('SP service connection ota-<env>-deploy: деплой пакета раздачи, без доступа к OTA-данным.')
 param deployPrincipalId string
-@description('Кто пишет подтверждения (BuildContext, DMYTRYSHEN): [{ id, type: User|Group }].')
-param approvers array
 @description('Имена ключей Key Vault этой среды, уже созданных владельцем; пусто — роль sign не выдаётся.')
 param signKeyNames array = []
 
@@ -114,7 +108,7 @@ resource dataBlob 'Microsoft.Storage/storageAccounts/blobServices@2023-05-01' = 
   }
 }
 
-var otaContainers = ['manifests', 'assets', 'journal', 'approvals']
+var otaContainers = ['manifests', 'assets', 'journal']
 
 resource containers 'Microsoft.Storage/storageAccounts/blobServices/containers@2023-05-01' = [for c in otaContainers: {
   parent: dataBlob
@@ -122,13 +116,13 @@ resource containers 'Microsoft.Storage/storageAccounts/blobServices/containers@2
   properties: { publicAccess: 'None' }
 }]
 
-// Защита от удаления аккаунта с журналом и подтверждениями.
+// Защита от удаления аккаунта с OTA-данными и журналом.
 resource dataLock 'Microsoft.Authorization/locks@2020-05-01' = {
   scope: data
   name: 'ota-data-no-delete'
   properties: {
     level: 'CanNotDelete'
-    notes: 'OTA responses, assets, journal and approvals: published URLs must stay readable.'
+    notes: 'OTA responses, assets and journal: published URLs must stay readable.'
   }
 }
 
@@ -249,21 +243,17 @@ resource publisherRole 'Microsoft.Authorization/roleDefinitions@2022-04-01' = {
 }
 
 // ── RBAC на контейнерах OTA-данных ──────────────────────────────────────────
-// Кто: server/gate — identities приложений, sign/publish — SP service connections.
+// Кто: server — identity раздачи, sign/publish — SP service connections.
 var containerGrants = [
   // Раздача: только чтение ответов и ассетов.
   { container: 'manifests', who: 'server', role: role.blobReader }
   { container: 'assets', who: 'server', role: role.blobReader }
-  // Gate: только подтверждения.
-  { container: 'approvals', who: 'gate', role: role.blobReader }
-  // Sign: подтверждения и журнал (монотонность времени), без записи.
-  { container: 'approvals', who: 'sign', role: role.blobReader }
+  // Sign: журнал (монотонность времени и serial), без записи.
   { container: 'journal', who: 'sign', role: role.blobReader }
-  // Publish: запись без delete; подтверждения — только чтение.
+  // Publish: запись без delete.
   { container: 'manifests', who: 'publish', role: publisherRole.id }
   { container: 'assets', who: 'publish', role: publisherRole.id }
   { container: 'journal', who: 'publish', role: publisherRole.id }
-  { container: 'approvals', who: 'publish', role: role.blobReader }
 ]
 
 module containerRoles 'modules/container-role.bicep' = [for (g, i) in containerGrants: {
@@ -273,34 +263,9 @@ module containerRoles 'modules/container-role.bicep' = [for (g, i) in containerG
     containerName: g.container
     principalId: g.who == 'server'
       ? serverIdentity.properties.principalId
-      : g.who == 'gate' ? gateIdentity.properties.principalId : g.who == 'sign' ? signPrincipalId : publishPrincipalId
+      : g.who == 'sign' ? signPrincipalId : publishPrincipalId
     principalType: 'ServicePrincipal'
     roleDefinitionId: g.role
-  }
-  dependsOn: [containers]
-}]
-
-// Владельцы пишут подтверждения и читают журнал.
-module approverRoles 'modules/container-role.bicep' = [for (a, i) in approvers: {
-  name: 'ota-${short}-approver-role-${i}'
-  params: {
-    storageAccountName: data.name
-    containerName: 'approvals'
-    principalId: a.id
-    principalType: a.type
-    roleDefinitionId: role.blobContributor
-  }
-  dependsOn: [containers]
-}]
-
-module approverJournalRoles 'modules/container-role.bicep' = [for (a, i) in approvers: {
-  name: 'ota-${short}-approver-journal-role-${i}'
-  params: {
-    storageAccountName: data.name
-    containerName: 'journal'
-    principalId: a.id
-    principalType: a.type
-    roleDefinitionId: role.blobReader
   }
   dependsOn: [containers]
 }]
@@ -336,8 +301,7 @@ resource gateQueueRole 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
   }
 }
 
-// Деплой: только пакет раздачи. Gate разворачивает владелец своей учёткой: код gate —
-// часть политики выдачи credentials.
+// Деплой: только пакет раздачи.
 module deployPackageRole 'modules/container-role.bicep' = {
   name: 'ota-${short}-deploy-package-role'
   params: {
@@ -402,11 +366,8 @@ module gate 'modules/function-app.bicep' = {
     hostStorageName: hosts[1].name
     deploymentContainerName: 'package-gate'
     appInsightsConnectionString: insights.properties.ConnectionString
-    maximumInstanceCount: 40
     appSettings: {
       OTA_ENVIRONMENT: environment
-      OTA_STORAGE_ACCOUNT_URL: 'https://${data.name}.blob.${az.environment().suffixes.storage}'
-      OTA_IDENTITY_CLIENT_ID: gateIdentity.properties.clientId
       OTA_ADO_ORGANIZATION_URL: adoOrganizationUrl
       OTA_ADO_PROJECT: adoProject
       OTA_ADO_PROJECT_ID: adoProjectId
@@ -415,10 +376,6 @@ module gate 'modules/function-app.bicep' = {
       OTA_TOOLS_REPOSITORY: toolsRepository
       OTA_GITHUB_CONNECTION_ID: githubConnectionId
       OTA_CALLER_SHA256: callerSha256
-      // Ведущий пробел: ARM вычисляет строковое значение параметра модуля, начинающееся с '[',
-      // как выражение ('[]' → InvalidTemplate). JSON.parse в gate пробел игнорирует.
-      OTA_ADO_APPROVER_IDS: ' ${string(adoApproverIds)}'
-      OTA_ADO_APPROVAL_CHECKS: ' ${string(adoApprovalChecks)}'
       OTA_ALLOWED_TOOLS_SHAS: allowedToolsShas
       GateQueue__queueServiceUri: 'https://${hosts[1].name}.queue.${az.environment().suffixes.storage}'
       GateQueue__credential: 'managedidentity'
@@ -460,4 +417,3 @@ output gateDefaultHostName string = gate.outputs.defaultHostName
 output dataStorageAccountUrl string = 'https://${data.name}.blob.${az.environment().suffixes.storage}'
 output keyVaultUri string = vault.properties.vaultUri
 output serverIdentityPrincipalId string = serverIdentity.properties.principalId
-output gateIdentityPrincipalId string = gateIdentity.properties.principalId

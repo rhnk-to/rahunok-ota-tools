@@ -226,7 +226,7 @@ async function main() {
   });
   const d = /** @type {import('../lib/descriptor.mjs').Descriptor} */ (descriptor);
   const lines = [
-    '### OTA: подтвердите эту попытку Prepare',
+    '### OTA: дескриптор Prepare',
     '',
     `| Поле | Значение |`,
     `| --- | --- |`,

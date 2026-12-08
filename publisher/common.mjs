@@ -1,20 +1,21 @@
 // @ts-check
-// Общее для Sign, Publish и approve: окружение ADO, загрузка и сверка входов.
+// Общее для Sign и Publish: загрузка дескриптора и сверка с запросом из GitHub.
 
 import { readFile } from 'node:fs/promises';
 
-import {
-  adoReader,
-  fetchJobArtifact,
-  verifyCaller,
-  verifyManualApprovals,
-} from '../lib/ado-evidence.mjs';
-import { parseApproval, compareApprovalWithDescriptor } from '../lib/approval.mjs';
-import { CONTAINERS, approvalBlobName } from '../lib/contract.mjs';
+import { adoReader, fetchJobArtifact, verifyCaller } from '../lib/ado-evidence.mjs';
+import { readAppRequests } from '../lib/ado-request.mjs';
 import { parseDescriptor } from '../lib/descriptor.mjs';
-import { fetchRunContext, verifyRunProvenance } from '../lib/provenance.mjs';
-import { verifyRepublish } from '../lib/republish.mjs';
+import {
+  PREPARE_STAGE,
+  RELEASE_STAGE,
+  readRunContext,
+  verifyRun,
+  verifySuccessfulJob,
+} from '../lib/provenance.mjs';
 import { sha256Hex } from '../lib/signing.mjs';
+
+import { checkCiSource } from './select-request.mjs';
 
 import { Refusal, requiredEnv } from './cli.mjs';
 
@@ -29,84 +30,81 @@ export async function readDescriptor(path) {
 }
 
 /**
- * Подтверждение текущей попытки Release из контейнера approvals.
- * @param {Pick<import('../lib/blob.mjs').BlobClient, 'getBuffer'>} blob
- * @param {import('../lib/contract.mjs').EnvironmentName} environment
- * @param {string} buildId
- * @param {number} releaseStageAttempt
- */
-export async function readApproval(blob, environment, buildId, releaseStageAttempt) {
-  const name = approvalBlobName(environment, buildId, releaseStageAttempt);
-  const found = await blob.getBuffer(CONTAINERS.approvals, name);
-  if (!found) {
-    throw new Refusal(
-      `no owner approval ${CONTAINERS.approvals}/${name}: the current Release attempt is not approved`,
-    );
-  }
-  return {
-    approval: parseApproval(JSON.parse(found.body.toString('utf8'))),
-    sha256: sha256Hex(found.body),
-  };
-}
-
-/**
- * Полная сверка входов job: дескриптор ↔ подтверждение ↔ прогон ADO.
  * @param {{
  *   environment: import('../lib/contract.mjs').EnvironmentName,
  *   descriptor: import('../lib/descriptor.mjs').Descriptor,
  *   descriptorSha256: string,
- *   approval: import('../lib/approval.mjs').Approval,
  *   ado: import('../lib/provenance.mjs').AdoPolicy,
- *   blob: Pick<import('../lib/blob.mjs').BlobClient, 'getBuffer'>,
- *   env?: NodeJS.ProcessEnv,
- *   fetchImpl?: typeof fetch,
+ *   env: NodeJS.ProcessEnv,
+ *   fetchImpl: typeof fetch,
  * }} input
  */
 export async function verifyJobInputs({
   environment,
   descriptor,
   descriptorSha256,
-  approval,
   ado,
-  blob,
-  env = process.env,
-  fetchImpl = fetch,
+  env,
+  fetchImpl,
 }) {
-  /** @type {string[]} */
-  const errors = [];
-  if (descriptor.environment !== environment) errors.push('descriptor environment');
-  if (approval.environment !== environment) errors.push('approval environment');
-  errors.push(...compareApprovalWithDescriptor(approval, descriptor, descriptorSha256));
+  if (checkCiSource(env) !== environment || descriptor.environment !== environment)
+    throw new Refusal('descriptor or build environment does not match the release environment');
+  const platform = requiredEnv('OTA_PLATFORM', env);
   const buildId = requiredEnv('BUILD_BUILDID', env);
-  if (buildId !== approval.buildId) errors.push('approval is for another run');
-  if (Number(requiredEnv('SYSTEM_STAGEATTEMPT', env)) !== approval.releaseStageAttempt) {
-    errors.push('approval is for another Release attempt');
-  }
-  if (errors.length) throw new Refusal('inputs do not match the approval', errors);
+  const prepareJobId = requiredEnv('OTA_PREPARE_JOB_ID', env);
+  const releaseStageAttempt = Number(requiredEnv('SYSTEM_STAGEATTEMPT', env));
+  if (descriptorSha256 !== requiredEnv('OTA_PREPARE_DIGEST', env))
+    throw new Refusal('descriptorSha256 does not match the Prepare output');
+  if (
+    descriptor.source.buildId !== buildId ||
+    descriptor.source.prepareJobId !== prepareJobId ||
+    descriptor.platform !== platform
+  )
+    throw new Refusal('descriptor does not match this run, Prepare job and platform');
 
-  const token = requiredEnv('SYSTEM_ACCESSTOKEN', env);
-  const { run, timeline } = await fetchRunContext({
-    policy: ado,
-    buildId,
-    token,
-    fetchImpl,
-  });
-  const provenance = verifyRunProvenance({
-    policy: ado,
-    approval,
-    run,
-    timeline,
-    allowedToolsShas: null,
-  });
-  if (provenance.length)
-    throw new Refusal('run provenance does not match the approval', provenance);
-  const reader = adoReader(ado, token, fetchImpl);
-  await verifyCaller(reader, run, approval.appSha);
-  await verifyManualApprovals(reader, approval, timeline, requiredEnv('SYSTEM_PLANID', env));
-  const artifact = await fetchJobArtifact(reader, buildId, approval.prepareJobId, 'descriptor');
+  const reader = adoReader(ado, requiredEnv('SYSTEM_ACCESSTOKEN', env), fetchImpl);
+  const { run, timeline } = await readRunContext(reader, buildId);
+  const { appSha, toolsSha, appRef } = verifyRun(ado, run, environment, buildId);
+  if (
+    appSha !== requiredEnv('BUILD_SOURCEVERSION', env) ||
+    appSha !== descriptor.source.sha ||
+    appRef !== descriptor.source.ref ||
+    ado.appRepository.toLowerCase() !== descriptor.source.repository.toLowerCase()
+  )
+    throw new Refusal('descriptor source does not match the app commit of this run');
+  verifySuccessfulJob(timeline, prepareJobId, PREPARE_STAGE, [`prepare.prepare_${platform}`]);
+  if (
+    !Number.isSafeInteger(releaseStageAttempt) ||
+    releaseStageAttempt < 1 ||
+    !timeline.some(
+      (r) =>
+        r.type === 'Stage' &&
+        r.identifier?.toLowerCase() === RELEASE_STAGE &&
+        r.attempt === releaseStageAttempt,
+    )
+  )
+    throw new Refusal('different Release attempt in the ADO timeline');
+
+  await verifyCaller(reader, run, appSha, environment);
+  const request = (await readAppRequests(reader, environment, appSha))[descriptor.platform];
+  if (
+    !request ||
+    request.operation !== descriptor.operation ||
+    request.expectRuntime !== descriptor.runtimeVersion
+  )
+    throw new Refusal('descriptor does not match the committed release request');
+  if (
+    request.operation === 'republish' &&
+    (request.source.buildId !== descriptor.republishOf?.buildId ||
+      request.source.prepareJobId !== descriptor.republishOf.prepareJobId ||
+      request.source.publishJobId !== descriptor.republishOf.publishJobId)
+  ) {
+    throw new Refusal('republish source does not match the committed release request');
+  }
+  const artifact = await fetchJobArtifact(reader, buildId, prepareJobId, 'descriptor');
   if (sha256Hex(artifact) !== descriptorSha256)
-    throw new Refusal('ADO descriptor artifact digest does not match the approval');
-  await verifyRepublish(reader, run, descriptor, blob);
+    throw new Refusal('ADO descriptor artifact digest does not match the Prepare output');
+  return { request, reader, appSha, toolsSha, appRef, buildId, prepareJobId, releaseStageAttempt };
 }
 
 /**
