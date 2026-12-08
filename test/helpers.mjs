@@ -416,7 +416,8 @@ export function adoRun({
 }
 
 /**
- * Минимальный «expo export»: metadata.json, assetmap.json, бандл и два ассета.
+ * Минимальный «expo export»: metadata.json, assetmap.json, бандл и ассеты
+ * (на Android ещё векторный drawable .xml, как у expo-router).
  * @param {string} dir
  * @param {'ios' | 'android'} platform
  */
@@ -424,6 +425,7 @@ export function makeExport(dir, platform) {
   const bundle = Buffer.from(`// hermes bytecode stand-in for ${platform}\n`);
   const png = Buffer.from('89504e470d0a1a0a-fake-png', 'utf8');
   const ttf = Buffer.from('fake-font-bytes', 'utf8');
+  const xml = Buffer.from('<vector android:width="24dp"/>', 'utf8');
   mkdirSync(join(dir, '_expo/static/js', platform), { recursive: true });
   mkdirSync(join(dir, 'assets'), { recursive: true });
   const bundlePath = `_expo/static/js/${platform}/entry-0123.hbc`;
@@ -432,6 +434,8 @@ export function makeExport(dir, platform) {
   const ttfHash = md5Hex(ttf);
   writeFileSync(join(dir, 'assets', pngHash), png);
   writeFileSync(join(dir, 'assets', ttfHash), ttf);
+  const xmlHash = md5Hex(xml);
+  if (platform === 'android') writeFileSync(join(dir, 'assets', xmlHash), xml);
   writeFileSync(
     join(dir, 'metadata.json'),
     JSON.stringify({
@@ -443,6 +447,7 @@ export function makeExport(dir, platform) {
           assets: [
             { path: `assets/${pngHash}`, ext: 'png' },
             { path: `assets/${ttfHash}`, ext: 'ttf' },
+            ...(platform === 'android' ? [{ path: `assets/${xmlHash}`, ext: 'xml' }] : []),
           ],
         },
       },
@@ -453,6 +458,9 @@ export function makeExport(dir, platform) {
     JSON.stringify({
       x1: { fileHashes: [pngHash], name: 'icon', type: 'png' },
       x2: { fileHashes: [ttfHash], name: 'Onest', type: 'ttf' },
+      ...(platform === 'android'
+        ? { x3: { fileHashes: [xmlHash], name: 'arrow_right', type: 'xml' } }
+        : {}),
     }),
   );
   return { bundle, png, ttf, bundlePath };
