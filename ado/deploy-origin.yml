@@ -1,0 +1,102 @@
+# Деплой Function раздачи OTA (tools repo, отдельный пайплайн ota-origin-deploy).
+# Учётка — ota-<env>-deploy: Website Contributor на сайт раздачи и запись в его контейнер
+# пакетов; ни sign, ни записи OTA-данных, ни gate (gate разворачивает владелец).
+# Код раздачи не может подделать подпись: ключа и права sign у него нет.
+name: ota-origin-$(Date:yyyyMMdd)$(Rev:.r)
+
+trigger: none
+pr: none
+
+parameters:
+  - name: environment
+    type: string
+    values: [staging, production]
+
+variables:
+  ${{ if eq(parameters.environment, 'production') }}:
+    APP_NAME: func-rhnkota-prod
+    RESOURCE_GROUP: rg-rahunok-ota-prod
+    ORIGIN: https://ota.rahunok.com
+  ${{ else }}:
+    APP_NAME: func-rhnkota-stg
+    RESOURCE_GROUP: rg-rahunok-ota-stg
+    ORIGIN: https://ota.letsrealtalk.com
+
+jobs:
+  - job: package
+    pool:
+      vmImage: ubuntu-24.04
+    timeoutInMinutes: 20
+    steps:
+      - checkout: self
+        fetchDepth: 1
+        persistCredentials: false
+      - task: NodeTool@0
+        inputs:
+          versionSpec: '22.x'
+      - script: npm ci --ignore-scripts --no-audit --no-fund && npm test && npm run typecheck
+        displayName: Тесты раздачи и издателя
+      - bash: |
+          set -euo pipefail
+          package="$AGENT_TEMPDIRECTORY/server.zip"
+          bash scripts/package-function.sh server "$package"
+          digest="$(sha256sum "$package" | cut -d ' ' -f 1)"
+          echo "##vso[task.setvariable variable=packageJobId;isOutput=true]$SYSTEM_JOBID"
+          echo "##vso[task.setvariable variable=packageSha256;isOutput=true]$digest"
+        name: ids
+        displayName: Пакет и SHA-256
+      - publish: $(Agent.TempDirectory)/server.zip
+        artifact: ota-server-$(System.JobId)
+
+  - job: deploy
+    dependsOn: package
+    pool:
+      vmImage: ubuntu-24.04
+    timeoutInMinutes: 20
+    variables:
+      packageJobId: $[ dependencies.package.outputs['ids.packageJobId'] ]
+      packageSha256: $[ dependencies.package.outputs['ids.packageSha256'] ]
+    steps:
+      - checkout: none
+      - task: DownloadPipelineArtifact@2
+        displayName: Пакет проверенной попытки
+        inputs:
+          source: current
+          artifact: ota-server-$(packageJobId)
+          path: $(Agent.TempDirectory)/package
+      - bash: |
+          set -euo pipefail
+          [[ "$PACKAGE_SHA256" =~ ^[a-f0-9]{64}$ ]]
+          printf '%s  %s\n' "$PACKAGE_SHA256" "$AGENT_TEMPDIRECTORY/package/server.zip" | sha256sum --check
+        displayName: Проверка SHA-256 до WIF
+        env:
+          PACKAGE_SHA256: $(packageSha256)
+          BASH_ENV: /dev/null
+      - task: AzureCLI@2
+        displayName: Деплой (Flex one deploy)
+        inputs:
+          azureSubscription: ota-${{ parameters.environment }}-deploy
+          scriptType: bash
+          scriptLocation: inlineScript
+          inlineScript: |
+            set -euo pipefail
+            az functionapp deployment source config-zip \
+              --resource-group "$RESOURCE_GROUP" --name "$APP_NAME" \
+              --src "$AGENT_TEMPDIRECTORY/package/server.zip"
+      - bash: |
+          set -euo pipefail
+          # Без обновлений для несуществующего runtime — 204; неверный протокол — 406.
+          code() { curl -s -o /dev/null -w '%{http_code}' "$@"; }
+          rt="$(printf '0%.0s' {1..40})"
+          s204="$(code -H 'expo-protocol-version: 1' -H 'expo-platform: ios' -H "expo-runtime-version: $rt" \
+            -H "expo-channel-name: $CHANNEL" -H 'expo-expect-signature: sig, keyid="probe", alg="rsa-v1_5-sha256"' \
+            "$ORIGIN/manifest")"
+          s406="$(code -H 'expo-protocol-version: 0' "$ORIGIN/manifest")"
+          echo "manifest probe: $s204 (ожидается 204), protocol probe: $s406 (ожидается 406)"
+          [[ "$s204" == 204 && "$s406" == 406 ]]
+        displayName: Проверка origin
+        env:
+          ${{ if eq(parameters.environment, 'production') }}:
+            CHANNEL: production
+          ${{ else }}:
+            CHANNEL: preview

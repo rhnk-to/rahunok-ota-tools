@@ -1,0 +1,20 @@
+{
+  "name": "rahunok-ota",
+  "private": true,
+  "description": "Signed Expo Updates origin (Azure Functions), publisher scripts and gate for Rahunok",
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "test": "node --test \"test/*.test.mjs\"",
+    "typecheck": "tsc -p tsconfig.json"
+  },
+  "dependencies": {
+    "@azure/functions": "4.17.1"
+  },
+  "devDependencies": {
+    "@types/node": "22.20.7",
+    "typescript": "6.0.3"
+  }
+}

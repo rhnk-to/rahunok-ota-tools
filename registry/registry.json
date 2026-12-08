@@ -1,0 +1,36 @@
+{
+  "schema": "rahunok-ota-registry/1",
+  "environments": {
+    "staging": {
+      "origin": "https://ota.letsrealtalk.com",
+      "storageAccountUrl": "https://strhnkotastgdata.blob.core.windows.net",
+      "ado": {
+        "organizationUrl": "https://dev.azure.com/rakhunok/",
+        "project": "rahunok-rn",
+        "pipelineId": 0,
+        "appRepository": "rhnk-to/rahunok-rn",
+        "toolsRepository": "rhnk-to/rahunok-ota-tools",
+        "githubConnectionId": "",
+        "callerSha256": "",
+        "approverIds": [],
+        "approvalChecks": []
+      }
+    },
+    "production": {
+      "origin": "https://ota.rahunok.com",
+      "storageAccountUrl": "https://strhnkotaproddata.blob.core.windows.net",
+      "ado": {
+        "organizationUrl": "https://dev.azure.com/rakhunok/",
+        "project": "rahunok-rn",
+        "pipelineId": 0,
+        "appRepository": "rhnk-to/rahunok-rn",
+        "toolsRepository": "rhnk-to/rahunok-ota-tools",
+        "githubConnectionId": "",
+        "callerSha256": "",
+        "approverIds": [],
+        "approvalChecks": []
+      }
+    }
+  },
+  "keys": []
+}

@@ -1,0 +1,349 @@
+# Корневой extends-шаблон подписанной OTA (tools repo). Required template на sign/write
+# connections указывает этот файл, repo rhnk-to/rahunok-ota-tools и ветку среды.
+# Проект: docs/deploy/ota-self-hosted-design.md, «Публикация и откат из ADO».
+#
+#   prepare (без секретов и подключений) → [ручной апрув + gate на connections]
+#   → release: sign (только sign) → publish (только запись) → sentry (только для publish)
+#
+# Шаблон не принимает stages/jobs/steps из app YAML: только значения параметров.
+parameters:
+  - name: environment
+    type: string
+    values: [staging, production]
+  - name: platform
+    type: string
+    values: [ios, android]
+  - name: operation
+    type: string
+    values: [publish, republish, rollback-embedded]
+  # Fingerprint доверенной нативной сборки этой тройки (из ios-release / android-release).
+  - name: expectRuntime
+    type: string
+  # Сертификат, с которым собрана эта нативная линия (certs/ota/<keyid>.crt): тот же явный
+  # выбор, что у нативной сборки, а не вывод из fingerprint.
+  - name: keyid
+    type: string
+  # Только для republish: прогон, Prepare и успешная попытка Publish из outcome.json.
+  - name: republishBuildId
+    type: string
+    default: ' '
+  - name: republishPrepareJobId
+    type: string
+    default: ' '
+  - name: republishPublishJobId
+    type: string
+    default: ' '
+
+variables:
+  OTA_TOOLS: $(Pipeline.Workspace)/s/tools
+  OTA_APP: $(Pipeline.Workspace)/s/app
+  ${{ if eq(parameters.environment, 'production') }}:
+    OTA_BRANCH: refs/heads/main
+  ${{ else }}:
+    OTA_BRANCH: refs/heads/staging
+
+stages:
+  - stage: prepare
+    displayName: Prepare (экспорт и дескриптор, без секретов)
+    jobs:
+      - job: prepare
+        displayName: Prepare
+        ${{ if eq(parameters.platform, 'ios') }}:
+          # Тот же агент, что у ios-release: fingerprint считается так же.
+          pool:
+            vmImage: macOS-26
+        ${{ else }}:
+          pool:
+            vmImage: ubuntu-24.04
+        timeoutInMinutes: 45
+        # Только несекретная конфигурация; Prepare не получает подключений и секретов.
+        variables:
+          - group: rahunok-config
+        steps:
+          - checkout: self
+            path: s/app
+            fetchDepth: 1
+            persistCredentials: false
+          - checkout: tools
+            path: s/tools
+            fetchDepth: 1
+            persistCredentials: false
+          - bash: |
+              set -euo pipefail
+              [[ "$BUILD_SOURCEBRANCH" == "$OTA_BRANCH" ]] || {
+                echo "##vso[task.logissue type=error]OTA $ENVIRONMENT: только из $OTA_BRANCH, прогон из $BUILD_SOURCEBRANCH."; exit 1; }
+              [[ "$EXPECT_RUNTIME" =~ ^[a-f0-9]{40}$ ]] || {
+                echo "##vso[task.logissue type=error]expectRuntime: fingerprint доверенной нативной сборки (40 hex)."; exit 1; }
+              [[ "$KEYID" =~ ^${CHANNEL}-${PLATFORM}-[a-z0-9-]+$ && -f "$OTA_APP/certs/ota/$KEYID.crt" ]] || {
+                echo "##vso[task.logissue type=error]keyid: certs/ota/<$CHANNEL-$PLATFORM-линия>.crt нативной сборки."; exit 1; }
+              if [[ "$OPERATION" == republish ]]; then
+                [[ "$REPUBLISH_BUILD_ID" =~ ^[0-9]+$ && "$REPUBLISH_JOB_ID" =~ ^[0-9a-f-]{36}$ && "$REPUBLISH_PUBLISH_JOB_ID" =~ ^[0-9a-f-]{36}$ ]] || {
+                  echo "##vso[task.logissue type=error]republish: укажите run ID, Prepare JobId и Publish JobId из outcome.json успешной публикации."; exit 1; }
+              fi
+              echo "##vso[task.setvariable variable=prepareJobId;isOutput=true]$SYSTEM_JOBID"
+            name: ids
+            displayName: Проверка входов
+            env:
+              ENVIRONMENT: ${{ parameters.environment }}
+              OPERATION: ${{ parameters.operation }}
+              EXPECT_RUNTIME: ${{ parameters.expectRuntime }}
+              KEYID: ${{ parameters.keyid }}
+              PLATFORM: ${{ parameters.platform }}
+              ${{ if eq(parameters.environment, 'production') }}:
+                CHANNEL: production
+              ${{ else }}:
+                CHANNEL: preview
+              REPUBLISH_BUILD_ID: ${{ trim(parameters.republishBuildId) }}
+              REPUBLISH_JOB_ID: ${{ trim(parameters.republishPrepareJobId) }}
+              REPUBLISH_PUBLISH_JOB_ID: ${{ trim(parameters.republishPublishJobId) }}
+          - task: NodeTool@0
+            displayName: Node 22
+            inputs:
+              versionSpec: '22.x'
+          - ${{ if eq(parameters.operation, 'publish') }}:
+              - script: npm ci
+                displayName: npm ci (приложение)
+                workingDirectory: $(OTA_APP)
+              - bash: |
+                  set -euo pipefail
+                  bash "$OTA_APP/scripts/release/ota-export.sh" --app-env "$APP_ENV" --platform "$PLATFORM" \
+                    --keyid "$KEYID" --expect-runtime "$EXPECT_RUNTIME" --out "$AGENT_TEMPDIRECTORY/export"
+                displayName: expo export (локально, без EAS и .env)
+                env:
+                  APP_ENV: ${{ parameters.environment }}
+                  PLATFORM: ${{ parameters.platform }}
+                  KEYID: ${{ parameters.keyid }}
+                  EXPECT_RUNTIME: ${{ parameters.expectRuntime }}
+                  # Публичные значения — из доверенной rahunok-config, не из EAS или PR.
+                  EXPO_PUBLIC_SENTRY_DSN: $(OTA_SENTRY_DSN)
+                  EXPO_PUBLIC_APP_STORE_URL: $(OTA_APP_STORE_URL)
+              - bash: |
+                  set -euo pipefail
+                  node "$OTA_TOOLS/publisher/prepare-descriptor.mjs" --environment "$ENVIRONMENT" \
+                    --platform "$PLATFORM" --operation publish --runtime "$EXPECT_RUNTIME" \
+                    --export-dir "$AGENT_TEMPDIRECTORY/export/dist" \
+                    --expo-config "$AGENT_TEMPDIRECTORY/export/expo-config.json" \
+                    --certificate "$OTA_APP/certs/ota/$KEYID.crt" \
+                    --out "$AGENT_TEMPDIRECTORY/prepare" --summary "$AGENT_TEMPDIRECTORY/summary.md"
+                displayName: Дескриптор и payload
+                env:
+                  ENVIRONMENT: ${{ parameters.environment }}
+                  PLATFORM: ${{ parameters.platform }}
+                  KEYID: ${{ parameters.keyid }}
+                  EXPECT_RUNTIME: ${{ parameters.expectRuntime }}
+              - publish: $(Agent.TempDirectory)/prepare/payload
+                artifact: ota-payload-$(System.JobId)
+                displayName: Артефакт payload
+              - publish: $(Agent.TempDirectory)/export/dist
+                artifact: ota-sentry-$(System.JobId)
+                displayName: Артефакт для Sentry (экспорт с source maps)
+          - ${{ if eq(parameters.operation, 'rollback-embedded') }}:
+              - bash: |
+                  set -euo pipefail
+                  node "$OTA_TOOLS/publisher/prepare-descriptor.mjs" --environment "$APP_ENV" \
+                    --platform "$PLATFORM" --operation rollback-embedded --runtime "$EXPECT_RUNTIME" \
+                    --certificate "$OTA_APP/certs/ota/$KEYID.crt" --out "$AGENT_TEMPDIRECTORY/prepare" \
+                    --summary "$AGENT_TEMPDIRECTORY/summary.md"
+                displayName: Дескриптор rollback
+                env:
+                  APP_ENV: ${{ parameters.environment }}
+                  PLATFORM: ${{ parameters.platform }}
+                  KEYID: ${{ parameters.keyid }}
+                  EXPECT_RUNTIME: ${{ parameters.expectRuntime }}
+          - ${{ if eq(parameters.operation, 'republish') }}:
+              - task: DownloadPipelineArtifact@2
+                displayName: Дескриптор источника
+                inputs:
+                  source: specific
+                  project: $(System.TeamProjectId)
+                  pipeline: $(System.DefinitionId)
+                  runVersion: specific
+                  runId: ${{ trim(parameters.republishBuildId) }}
+                  artifact: ota-descriptor-${{ trim(parameters.republishPrepareJobId) }}
+                  path: $(Agent.TempDirectory)/source/descriptor
+              - task: DownloadPipelineArtifact@2
+                displayName: Payload источника
+                inputs:
+                  source: specific
+                  project: $(System.TeamProjectId)
+                  pipeline: $(System.DefinitionId)
+                  runVersion: specific
+                  runId: ${{ trim(parameters.republishBuildId) }}
+                  artifact: ota-payload-${{ trim(parameters.republishPrepareJobId) }}
+                  path: $(Agent.TempDirectory)/source/payload
+              - bash: |
+                  set -euo pipefail
+                  node "$OTA_TOOLS/publisher/prepare-descriptor.mjs" --environment "$APP_ENV" \
+                    --platform "$PLATFORM" --operation republish --runtime "$EXPECT_RUNTIME" \
+                    --certificate "$OTA_APP/certs/ota/$KEYID.crt" \
+                    --source-descriptor "$AGENT_TEMPDIRECTORY/source/descriptor/descriptor.json" \
+                    --source-payload "$AGENT_TEMPDIRECTORY/source/payload" \
+                    --source-build-id "$REPUBLISH_BUILD_ID" \
+                    --source-publish-job-id "$REPUBLISH_PUBLISH_JOB_ID" \
+                    --out "$AGENT_TEMPDIRECTORY/prepare" --summary "$AGENT_TEMPDIRECTORY/summary.md"
+                displayName: Дескриптор republish
+                env:
+                  APP_ENV: ${{ parameters.environment }}
+                  PLATFORM: ${{ parameters.platform }}
+                  KEYID: ${{ parameters.keyid }}
+                  EXPECT_RUNTIME: ${{ parameters.expectRuntime }}
+                  REPUBLISH_BUILD_ID: ${{ trim(parameters.republishBuildId) }}
+                  REPUBLISH_PUBLISH_JOB_ID: ${{ trim(parameters.republishPublishJobId) }}
+              - publish: $(Agent.TempDirectory)/prepare/payload
+                artifact: ota-payload-$(System.JobId)
+                displayName: Артефакт payload
+          - publish: $(Agent.TempDirectory)/prepare/descriptor.json
+            artifact: ota-descriptor-$(System.JobId)
+            displayName: Артефакт дескриптора
+
+  - stage: release
+    displayName: Release (подпись и публикация)
+    dependsOn: prepare
+    condition: succeeded()
+    variables:
+      prepareJobId: $[ stageDependencies.prepare.prepare.outputs['ids.prepareJobId'] ]
+    jobs:
+      - job: sign
+        displayName: Sign (Key Vault sign, без записи)
+        pool:
+          vmImage: ubuntu-24.04
+        timeoutInMinutes: 15
+        steps:
+          - checkout: tools
+            path: s/tools
+            fetchDepth: 1
+            persistCredentials: false
+          - task: DownloadPipelineArtifact@2
+            displayName: Дескриптор утверждённой попытки
+            inputs:
+              source: current
+              artifact: ota-descriptor-$(prepareJobId)
+              path: $(Agent.TempDirectory)/descriptor
+          - task: NodeTool@0
+            displayName: Node 22
+            inputs:
+              versionSpec: '22.x'
+          - task: AzureCLI@2
+            name: ids
+            displayName: sign.mjs
+            inputs:
+              azureSubscription: ota-${{ parameters.environment }}-sign
+              scriptType: bash
+              scriptLocation: inlineScript
+              inlineScript: |
+                set -euo pipefail
+                source "$OTA_TOOLS/scripts/release-environment.sh"
+                node "$OTA_TOOLS/publisher/sign.mjs" --environment "$ENVIRONMENT" \
+                  --registry "$OTA_TOOLS/registry/registry.json" \
+                  --descriptor "$AGENT_TEMPDIRECTORY/descriptor/descriptor.json" \
+                  --out "$AGENT_TEMPDIRECTORY/signed"
+                echo "##vso[task.setvariable variable=signJobId;isOutput=true]$SYSTEM_JOBID"
+            env:
+              BASH_ENV: /dev/null
+              ENVIRONMENT: ${{ parameters.environment }}
+              SYSTEM_ACCESSTOKEN: $(System.AccessToken)
+          - publish: $(Agent.TempDirectory)/signed
+            artifact: ota-signed-$(System.JobId)
+            displayName: Артефакт готового ответа
+
+      - job: publish
+        displayName: Publish (запись Blob и CAS, без sign)
+        dependsOn: sign
+        condition: succeeded()
+        pool:
+          vmImage: ubuntu-24.04
+        timeoutInMinutes: 30
+        variables:
+          signJobId: $[ dependencies.sign.outputs['ids.signJobId'] ]
+        steps:
+          - checkout: tools
+            path: s/tools
+            fetchDepth: 1
+            persistCredentials: false
+          - task: DownloadPipelineArtifact@2
+            displayName: Дескриптор
+            inputs:
+              source: current
+              artifact: ota-descriptor-$(prepareJobId)
+              path: $(Agent.TempDirectory)/descriptor
+          - ${{ if ne(parameters.operation, 'rollback-embedded') }}:
+              - task: DownloadPipelineArtifact@2
+                displayName: Payload
+                inputs:
+                  source: current
+                  artifact: ota-payload-$(prepareJobId)
+                  path: $(Agent.TempDirectory)/payload
+          - task: DownloadPipelineArtifact@2
+            displayName: Готовый ответ (Sign)
+            inputs:
+              source: current
+              artifact: ota-signed-$(signJobId)
+              path: $(Agent.TempDirectory)/signed
+          - task: NodeTool@0
+            displayName: Node 22
+            inputs:
+              versionSpec: '22.x'
+          - task: AzureCLI@2
+            displayName: publish.mjs
+            inputs:
+              azureSubscription: ota-${{ parameters.environment }}-write
+              scriptType: bash
+              scriptLocation: inlineScript
+              inlineScript: |
+                set -euo pipefail
+                args=(--environment "$ENVIRONMENT" --registry "$OTA_TOOLS/registry/registry.json"
+                  --descriptor "$AGENT_TEMPDIRECTORY/descriptor/descriptor.json"
+                  --signed "$AGENT_TEMPDIRECTORY/signed"
+                  --journal-out "$AGENT_TEMPDIRECTORY/journal/outcome.json")
+                [[ "$OPERATION" == rollback-embedded ]] || args+=(--payload "$AGENT_TEMPDIRECTORY/payload")
+                mkdir -p "$AGENT_TEMPDIRECTORY/journal"
+                source "$OTA_TOOLS/scripts/release-environment.sh"
+                node "$OTA_TOOLS/publisher/publish.mjs" "${args[@]}"
+            env:
+              BASH_ENV: /dev/null
+              ENVIRONMENT: ${{ parameters.environment }}
+              OPERATION: ${{ parameters.operation }}
+              SYSTEM_ACCESSTOKEN: $(System.AccessToken)
+          # Журнал прогона в ADO — и при сбое после CAS, чтобы видеть статус операции.
+          - publish: $(Agent.TempDirectory)/journal
+            artifact: ota-journal-$(System.JobId)
+            displayName: Журнал публикации
+            condition: succeededOrFailed()
+
+      - ${{ if eq(parameters.operation, 'publish') }}:
+          - job: sentry
+            displayName: Source maps в Sentry
+            dependsOn: publish
+            condition: succeeded()
+            pool:
+              vmImage: ubuntu-24.04
+            timeoutInMinutes: 20
+            variables:
+              - group: rahunok-ota-sentry
+            steps:
+              - checkout: self
+                path: s/app
+                fetchDepth: 1
+                persistCredentials: false
+              - task: NodeTool@0
+                displayName: Node 22
+                inputs:
+                  versionSpec: '22.x'
+              - script: npm ci
+                displayName: npm ci (приложение)
+                workingDirectory: $(OTA_APP)
+              - task: DownloadPipelineArtifact@2
+                displayName: Экспорт с source maps
+                inputs:
+                  source: current
+                  artifact: ota-sentry-$(prepareJobId)
+                  path: $(Agent.TempDirectory)/dist
+              - bash: |
+                  set -euo pipefail
+                  export SENTRY_LOAD_DOTENV=0 EXPO_NO_DOTENV=1 APP_ENV="$ENVIRONMENT" SENTRY_ORG=rahunok SENTRY_PROJECT=react-native
+                  npx sentry-expo-upload-sourcemaps "$AGENT_TEMPDIRECTORY/dist"
+                displayName: sentry-expo-upload-sourcemaps
+                workingDirectory: $(OTA_APP)
+                env:
+                  ENVIRONMENT: ${{ parameters.environment }}
+                  SENTRY_AUTH_TOKEN: $(sentry-auth-token)
