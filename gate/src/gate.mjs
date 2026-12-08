@@ -26,6 +26,13 @@ import { verifyRun } from '../../lib/provenance.mjs';
 const GUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 /**
+ * Хаб плана, из которого пришёл вызов. Invoke Azure Function как check ресурса
+ * (Approvals & Checks) исполняется в плане хаба `checks`, а не в orchestration plan сборки;
+ * `build` — агентless-задача внутри самой сборки.
+ */
+export const CHECK_HUBS = /** @type {const} */ (['build', 'checks']);
+
+/**
  * Разбор заголовков вызова check. Токен принимается только для своей организации и
  * проекта: gate не отправит его на чужой URL.
  * @param {{ get(name: string): string | null }} headers
@@ -79,7 +86,9 @@ export function validateCheck(value, policy) {
   if (request.projectId.toLowerCase() !== policy.projectId.toLowerCase()) {
     throw new Error('foreign project');
   }
-  if (request.hubName !== 'build') throw new Error('unexpected hub');
+  if (!(/** @type {readonly string[]} */ (CHECK_HUBS).includes(request.hubName))) {
+    throw new Error('unexpected hub');
+  }
   for (const id of [request.planId, request.jobId, request.taskInstanceId]) {
     if (!GUID_RE.test(id)) throw new Error('malformed plan identifiers');
   }
@@ -103,13 +112,10 @@ export async function evaluateCheck({ request, policy, fetchImpl = fetch }) {
     /** @type {{ id?: number, definition?: { id?: number }, orchestrationPlan?: { planId?: string }, reason?: string, sourceBranch?: string, sourceVersion?: string }} */ (
       await ado.get(`build/builds/${buildId}?api-version=7.1`).then((r) => r.json())
     );
-  if (
-    String(build.id) !== buildId ||
-    build.definition?.id !== policy.ado.pipelineId ||
-    build.orchestrationPlan?.planId !== request.planId
-  ) {
+  if (String(build.id) !== buildId || build.definition?.id !== policy.ado.pipelineId) {
     throw new Error('ADO build does not belong to the allowed pipeline and callback plan');
   }
+  await assertCallbackBelongsToBuild(ado, request, build);
   if (build.reason !== 'individualCI' && build.reason !== 'batchedCI') {
     throw new Error('WIF requires a CI-triggered build');
   }
@@ -128,6 +134,40 @@ export async function evaluateCheck({ request, policy, fetchImpl = fetch }) {
   if (!Object.keys(selected).length) throw new Error('no OTA platform selected in the run commit');
   // ADO checks service connections for the entire Release stage, not one platform job.
   await assertActiveRequests(ado, policy.environment, selected);
+}
+
+/**
+ * Вызов должен принадлежать этой сборке. Хаб `build`: план вызова — orchestration plan
+ * сборки. Хаб `checks`: у проверки свой план, поэтому в timeline сборки должна быть
+ * незавершённая запись Checkpoint с id из вызова (план, job или экземпляр задачи).
+ * @param {{ get(path: string): Promise<Response> }} ado
+ * @param {CheckRequest} request
+ * @param {{ orchestrationPlan?: { planId?: string } }} build
+ */
+async function assertCallbackBelongsToBuild(ado, request, build) {
+  if (request.hubName === 'build') {
+    if (build.orchestrationPlan?.planId !== request.planId) {
+      throw new Error('ADO build does not belong to the allowed pipeline and callback plan');
+    }
+    return;
+  }
+  const timeline = /** @type {{ records?: { id?: string, type?: string, state?: string }[] }} */ (
+    await ado
+      .get(`build/builds/${request.buildId}/timeline?api-version=7.1`)
+      .then((r) => r.json())
+  );
+  const ids = new Set(
+    [request.planId, request.jobId, request.taskInstanceId].map((id) => id.toLowerCase()),
+  );
+  const pending = (timeline.records ?? []).some(
+    (record) =>
+      typeof record.id === 'string' &&
+      ids.has(record.id.toLowerCase()) &&
+      typeof record.type === 'string' &&
+      record.type.startsWith('Checkpoint') &&
+      record.state !== 'completed',
+  );
+  if (!pending) throw new Error('check callback plan is not a pending checkpoint of this build');
 }
 
 /**

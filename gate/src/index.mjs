@@ -50,7 +50,11 @@ app.http('check', {
       context.log(`gate: queued check for run ${check.buildId}`);
       return { status: 200 };
     } catch (error) {
-      context.warn(`gate: rejected call: ${error instanceof Error ? error.message : error}`);
+      // Идентификаторы вызова не секретны (AuthToken не пишем): без них отказ не разобрать.
+      const hub = String(request.headers.get('HubName') ?? '').replace(/[^A-Za-z0-9_-]/g, '').slice(0, 32);
+      context.warn(
+        `gate: rejected call: ${error instanceof Error ? error.message : error} (hub '${hub}')`,
+      );
       return { status: 400 };
     }
   },
@@ -67,7 +71,8 @@ app.storageQueue('evaluate', {
       result = /** @type {const} */ ('succeeded');
     } catch (error) {
       context.warn(
-        `gate: run ${check.buildId} refused: ${error instanceof Error ? error.message : 'evaluation failed'}`,
+        `gate: run ${check.buildId} refused: ${error instanceof Error ? error.message : 'evaluation failed'}` +
+          ` (hub ${check.hubName}, plan ${check.planId}, job ${check.jobId}, task ${check.taskInstanceId})`,
       );
       result = /** @type {const} */ ('failed');
     }
