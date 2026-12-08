@@ -5,8 +5,8 @@ import { test } from 'node:test';
 import { evaluateCheck, parseCheckHeaders, postDecision } from '../gate/src/gate.mjs';
 import { ADO_POLICY, APP_SHA, CALLER_YAML, RUNTIME_IOS, TOOLS_SHA } from './helpers.mjs';
 
-/** @param {'staging'|'production'} environment */
-function fixture(environment = 'staging') {
+/** @param {'staging'|'production'} environment @param {'build'|'checks'} [hub] */
+function fixture(environment = 'staging', hub = 'build') {
   const branch = environment === 'staging' ? 'staging' : 'main';
   const ref = `refs/heads/${branch}`;
   const channel = environment === 'staging' ? 'preview' : 'production';
@@ -27,7 +27,7 @@ function fixture(environment = 'staging') {
     new Headers({
       PlanUrl: ado.organizationUrl,
       ProjectId: policy.projectId,
-      HubName: 'build',
+      HubName: hub,
       PlanId: randomUUID(),
       JobId: randomUUID(),
       TaskInstanceId: randomUUID(),
@@ -42,7 +42,13 @@ function fixture(environment = 'staging') {
     sourceVersion: APP_SHA,
     sourceBranch: ref,
     reason: 'individualCI',
-    orchestrationPlan: { planId: request.planId },
+    orchestrationPlan: { planId: hub === 'build' ? request.planId : randomUUID() },
+  };
+  const timeline = {
+    records: [
+      { id: randomUUID(), type: 'Stage', state: 'pending' },
+      { id: request.jobId, type: 'Checkpoint.TaskCheck', state: 'inProgress' },
+    ],
   };
   const run = {
     id: 107,
@@ -78,6 +84,7 @@ function fixture(environment = 'staging') {
     assert.equal(new Headers(init?.headers).get('authorization'), 'Bearer server-callback-fixture');
     assert.equal(url.hostname, 'dev.azure.com');
     if (url.pathname.endsWith('/build/builds/107')) return Response.json(build);
+    if (url.pathname.endsWith('/build/builds/107/timeline')) return Response.json(timeline);
     if (url.pathname.endsWith(`/pipelines/${ado.pipelineId}/runs/107`)) return Response.json(run);
     if (url.pathname.endsWith(`/build/definitions/${ado.pipelineId}`)) {
       assert.equal(url.searchParams.get('revision'), '8');
@@ -106,6 +113,7 @@ function fixture(environment = 'staging') {
     policy,
     request,
     build,
+    timeline,
     run,
     state,
     ios,
@@ -153,6 +161,61 @@ for (const environment of /** @type {const} */ (['staging', 'production'])) {
     await assert.rejects(f.gate(), /registered pipeline id/);
   });
 }
+
+test('checks hub: admits only a pending checkpoint of this build, rejects other hubs', async () => {
+  const f = fixture('staging', 'checks');
+  await f.gate();
+  const [, checkpoint] = f.timeline.records;
+  checkpoint.id = f.request.taskInstanceId.toUpperCase();
+  await f.gate();
+  checkpoint.state = 'completed';
+  await assert.rejects(f.gate(), /pending checkpoint of this build/);
+  checkpoint.state = 'inProgress';
+  checkpoint.type = 'Task';
+  await assert.rejects(f.gate(), /pending checkpoint of this build/);
+  checkpoint.type = 'Checkpoint.TaskCheck';
+  checkpoint.id = randomUUID();
+  await assert.rejects(f.gate(), /pending checkpoint of this build/);
+  checkpoint.id = f.request.planId;
+  await f.gate();
+  f.build.reason = 'manual';
+  await assert.rejects(f.gate(), /CI-triggered/);
+  for (const hub of ['release', 'Build', 'Checks']) {
+    assert.throws(
+      () =>
+        parseCheckHeaders(
+          new Headers({
+            PlanUrl: f.policy.ado.organizationUrl,
+            ProjectId: f.policy.projectId,
+            HubName: hub,
+            PlanId: randomUUID(),
+            JobId: randomUUID(),
+            TaskInstanceId: randomUUID(),
+            BuildId: '107',
+            AuthToken: 'x',
+          }),
+          f.policy,
+        ),
+      /unexpected hub/,
+      hub,
+    );
+  }
+});
+
+test('build hub still requires the orchestration plan of the build', async () => {
+  const f = fixture();
+  f.build.orchestrationPlan.planId = randomUUID();
+  f.timeline.records[1].id = f.request.planId;
+  await assert.rejects(f.gate(), /callback plan/);
+});
+
+test('callback posts to the checks hub for a resource check', async () => {
+  const f = fixture('staging', 'checks');
+  await postDecision(f.request, 'succeeded', async (input) => {
+    assert.match(String(input), /\/_apis\/distributedtask\/hubs\/checks\/plans\//);
+    return new Response(null, { status: 200 });
+  });
+});
 
 test('gate rejects absent, changed, repointed, and unreadable branch-head requests', async () => {
   const f = fixture();
