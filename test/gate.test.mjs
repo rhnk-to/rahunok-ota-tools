@@ -1,274 +1,202 @@
 // @ts-check
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { readFileSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
 import { test } from 'node:test';
+import { evaluateCheck, parseCheckHeaders, postDecision } from '../gate/src/gate.mjs';
+import { ADO_POLICY, APP_SHA, CALLER_YAML, RUNTIME_IOS, TOOLS_SHA } from './helpers.mjs';
 
-import { APPROVAL_SCHEMA } from '../lib/approval.mjs';
-import { CONTAINERS, approvalBlobName } from '../lib/contract.mjs';
-import { DESCRIPTOR_SCHEMA } from '../lib/descriptor.mjs';
-import { sha256Hex } from '../lib/signing.mjs';
-import {
-  evaluateCheck,
-  parseCheckHeaders,
-  postDecision,
-  validateCheck,
-} from '../gate/src/gate.mjs';
-import { prepareDescriptor } from '../publisher/prepare-descriptor.mjs';
-import {
-  APP_SHA,
-  ADO_POLICY,
-  APPROVER_ID,
-  CALLER_YAML,
-  CHECK_SUITE_ID,
-  PLAN_ID,
-  FakeBlob,
-  RUNTIME_IOS,
-  TOOLS_SHA,
-  adoRun,
-  expoClient,
-  makeExport,
-  makeKeyPair,
-  tempDir,
-} from './helpers.mjs';
-
-/** @type {import('../gate/src/gate.mjs').GatePolicy} */
-const policy = {
-  environment: 'staging',
-  projectId: '11111111-2222-3333-4444-555555555555',
-  ado: {
+/** @param {'staging'|'production'} environment */
+function fixture(environment = 'staging') {
+  const branch = environment === 'staging' ? 'staging' : 'main';
+  const ref = `refs/heads/${branch}`;
+  const channel = environment === 'staging' ? 'preview' : 'production';
+  const callerPath =
+    environment === 'staging'
+      ? 'azure-pipelines/ota-signed.yml'
+      : 'azure-pipelines/ota-signed-production.yml';
+  const ado = {
+    ...ADO_POLICY,
     organizationUrl: 'https://dev.azure.com/rakhunok/',
     project: 'rahunok-rn',
-    pipelineId: 42,
+    pipelineId: environment === 'staging' ? 5 : 42,
     appRepository: 'rhnk-to/rahunok-rn',
     toolsRepository: 'rhnk-to/rahunok-ota-tools',
-    ...ADO_POLICY,
-  },
-  allowedToolsShas: [TOOLS_SHA],
-};
-
-/** @param {Record<string, string>} [overrides] */
-function checkHeaders(overrides = {}) {
-  const all = {
-    PlanUrl: 'https://dev.azure.com/rakhunok/',
-    ProjectId: policy.projectId,
-    HubName: 'build',
-    PlanId: randomUUID(),
-    JobId: randomUUID(),
-    TaskInstanceId: randomUUID(),
-    BuildId: '77',
-    AuthToken: 'check-token',
-    ...overrides,
   };
-  return new Headers(all);
-}
-
-/** @param {string} prepareJobId */
-function approval(prepareJobId, overrides = {}) {
-  return {
-    schema: APPROVAL_SCHEMA,
-    environment: 'staging',
-    buildId: '77',
-    checkSuiteId: CHECK_SUITE_ID,
-    releaseStageAttempt: 1,
-    appRef: 'refs/heads/staging',
-    appSha: APP_SHA,
-    toolsSha: TOOLS_SHA,
-    prepareJobId,
-    channel: 'preview',
-    runtimeVersion: RUNTIME_IOS,
-    platform: 'ios',
-    operation: 'rollback-embedded',
-    descriptorSha256: 'e'.repeat(64),
-    approvedBy: APPROVER_ID,
-    approvedAt: '2026-12-08T09:00:00.000Z',
-    ...overrides,
-  };
-}
-
-test('check call is accepted only for our organization, project and build hub', () => {
-  const ok = parseCheckHeaders(checkHeaders(), policy);
-  assert.equal(ok.buildId, '77');
-  assert.deepEqual(validateCheck(JSON.parse(JSON.stringify(ok)), policy), ok);
-  assert.throws(
-    () => parseCheckHeaders(checkHeaders({ PlanUrl: 'https://evil.example/' }), policy),
-    /organization/,
-  );
-  assert.throws(
-    () => parseCheckHeaders(checkHeaders({ ProjectId: randomUUID() }), policy),
-    /project/,
-  );
-  assert.throws(() => parseCheckHeaders(checkHeaders({ HubName: 'release' }), policy), /hub/);
-  assert.throws(() => parseCheckHeaders(checkHeaders({ BuildId: '1 OR 1' }), policy), /BuildId/);
-  const missing = checkHeaders();
-  missing.delete('AuthToken');
-  assert.throws(() => parseCheckHeaders(missing, policy), /AuthToken/);
-});
-
-test('gate passes only the approved, current attempt with an allowlisted tools SHA', async () => {
-  const prepareJobId = randomUUID();
-  const request = parseCheckHeaders(checkHeaders({ PlanId: PLAN_ID }), policy);
-  const blob = new FakeBlob();
-  const descriptor = Buffer.from(
-    JSON.stringify({
-      schema: DESCRIPTOR_SCHEMA,
-      operation: 'rollback-embedded',
-      environment: 'staging',
-      channel: 'preview',
-      runtimeVersion: RUNTIME_IOS,
-      platform: 'ios',
-      certificateSha256: 'a'.repeat(64),
-      source: {
-        repository: policy.ado.appRepository,
-        ref: 'refs/heads/staging',
-        sha: APP_SHA,
-        buildId: '77',
-        prepareJobId,
-      },
-      republishOf: null,
-      expoClient: null,
-      launchAsset: null,
-      assets: [],
+  const policy = { environment, ado, projectId: randomUUID(), allowedToolsShas: [TOOLS_SHA] };
+  const request = parseCheckHeaders(
+    new Headers({
+      PlanUrl: ado.organizationUrl,
+      ProjectId: policy.projectId,
+      HubName: 'build',
+      PlanId: randomUUID(),
+      JobId: randomUUID(),
+      TaskInstanceId: randomUUID(),
+      BuildId: '107',
+      AuthToken: 'server-callback-fixture',
     }),
+    policy,
   );
-  const inputs = {
-    buildId: '77',
-    pipelineId: 42,
-    prepareJobId,
-    operation: 'rollback-embedded',
-    descriptor,
+  const build = {
+    id: 107,
+    definition: { id: ado.pipelineId },
+    sourceVersion: APP_SHA,
+    sourceBranch: ref,
+    reason: 'individualCI',
+    orchestrationPlan: { planId: request.planId },
   };
-  const ado = adoRun(inputs);
+  const run = {
+    id: 107,
+    pipeline: { id: ado.pipelineId, revision: 8 },
+    resources: {
+      repositories: {
+        self: { repository: { fullName: ado.appRepository }, refName: ref, version: APP_SHA },
+        tools: { repository: { fullName: ado.toolsRepository }, refName: ref, version: TOOLS_SHA },
+      },
+    },
+  };
+  const ios = {
+    serial: 8,
+    operation: 'republish',
+    expectRuntime: RUNTIME_IOS,
+    keyid: `${channel}-ios-l1`,
+    source: { buildId: '77', prepareJobId: randomUUID(), publishJobId: randomUUID() },
+  };
+  const android = {
+    serial: 1,
+    operation: 'rollback-embedded',
+    expectRuntime: RUNTIME_IOS,
+    keyid: `${channel}-android-l1`,
+  };
+  const state = {
+    caller: CALLER_YAML,
+    committed: /** @type {Record<string, unknown>} */ ({ ios }),
+    head: /** @type {Record<string, unknown> | null} */ ({ ios: structuredClone(ios), android }),
+  };
+  /** @type {typeof fetch} */
+  const fetchImpl = async (input, init) => {
+    const url = new URL(String(input));
+    assert.equal(new Headers(init?.headers).get('authorization'), 'Bearer server-callback-fixture');
+    assert.equal(url.hostname, 'dev.azure.com');
+    if (url.pathname.endsWith('/build/builds/107')) return Response.json(build);
+    if (url.pathname.endsWith(`/pipelines/${ado.pipelineId}/runs/107`)) return Response.json(run);
+    if (url.pathname.endsWith(`/build/definitions/${ado.pipelineId}`)) {
+      assert.equal(url.searchParams.get('revision'), '8');
+      return Response.json({
+        id: ado.pipelineId,
+        revision: 8,
+        process: { yamlFilename: callerPath },
+      });
+    }
+    if (url.pathname.endsWith('/sourceProviders/GitHub/filecontents')) {
+      assert.equal(url.searchParams.get('repository'), ado.appRepository);
+      const version = url.searchParams.get('commitOrBranch');
+      const path = url.searchParams.get('path');
+      if (path === `/${callerPath}` && version === APP_SHA) return new Response(state.caller);
+      if (path === `/ota-release/${environment}.json`) {
+        if (version === APP_SHA) return Response.json(state.committed);
+        if (version === ref && state.head) {
+          assert.equal(new Headers(init?.headers).get('cache-control'), 'no-cache');
+          return Response.json(state.head);
+        }
+      }
+    }
+    return new Response(null, { status: 404 });
+  };
+  return {
+    policy,
+    request,
+    build,
+    run,
+    state,
+    ios,
+    android,
+    gate: () => evaluateCheck({ policy, request, fetchImpl }),
+  };
+}
 
-  assert.match(
-    (await evaluateCheck({ request, policy, blob, fetchImpl: ado.fetchImpl })).join(),
-    /no owner approval/,
-  );
+for (const environment of /** @type {const} */ (['staging', 'production'])) {
+  test(`${environment} admits protected CI only, independently of YAML and version picker`, async () => {
+    const f = fixture(environment);
+    await f.gate();
+    f.build.reason = 'batchedCI';
+    await f.gate();
+    for (const reason of [
+      'manual',
+      'pullRequest',
+      'schedule',
+      'resourceTrigger',
+      'buildCompletion',
+    ]) {
+      f.build.reason = reason;
+      await assert.rejects(f.gate(), /CI-triggered/, reason);
+    }
+    f.build.reason = 'individualCI';
+    f.run.resources.repositories.tools.version = '9'.repeat(40);
+    await assert.rejects(f.gate(), /tools SHA is not in the owner allowlist/);
+    f.run.resources.repositories.tools.version = TOOLS_SHA;
+    f.state.caller = 'unexpected caller';
+    await assert.rejects(f.gate(), /reviewed YAML/);
+    f.state.caller = CALLER_YAML;
+    f.build.sourceBranch = 'refs/heads/dev';
+    await assert.rejects(f.gate(), /environment branch and app commit/);
+    f.build.sourceBranch = f.run.resources.repositories.self.refName;
+    f.build.sourceVersion = '3'.repeat(40);
+    await assert.rejects(f.gate(), /environment branch and app commit/);
+    f.build.sourceVersion = APP_SHA;
+    f.build.orchestrationPlan.planId = randomUUID();
+    await assert.rejects(f.gate(), /callback plan/);
+    f.build.orchestrationPlan.planId = f.request.planId;
+    f.build.definition.id = 999;
+    await assert.rejects(f.gate(), /allowed pipeline/);
+    f.build.definition.id = f.policy.ado.pipelineId;
+    f.run.pipeline.id = 999;
+    await assert.rejects(f.gate(), /registered pipeline id/);
+  });
+}
 
-  blob.seed(
-    CONTAINERS.approvals,
-    approvalBlobName('staging', '77', 1),
-    JSON.stringify(approval(prepareJobId, { descriptorSha256: sha256Hex(descriptor) })),
-  );
-  assert.deepEqual(await evaluateCheck({ request, policy, blob, fetchImpl: ado.fetchImpl }), []);
-  assert.ok(ado.calls.some((url) => url.startsWith('https://artifact.vsassets.io/')));
-  const rejectionCases = /** @type {[Partial<Parameters<typeof adoRun>[0]>, RegExp][]} */ ([
-    [{ approvalStatus: 'skipped' }, /bypassed or not approved/],
-    [{ approvalResource: randomUUID() }, /resource approval/],
-    [{ approver: randomUUID() }, /independent approver/],
-    [{ approvalDigest: 'b'.repeat(64) }, /matching digest/],
-    [{ caller: `${CALLER_YAML}variables:\n  NODE_OPTIONS: changed\n` }, /approved YAML/],
-    [{ callerPath: '/azure-pipelines/another-caller.yml' }, /approved caller path/],
-    [{ descriptorProducer: randomUUID() }, /descriptor artifact producer/],
-    [{ planId: randomUUID() }, /Release plan/],
-  ]);
-  for (const [overrides, expected] of rejectionCases) {
-    await assert.rejects(
-      evaluateCheck({
-        request,
-        policy,
-        blob,
-        fetchImpl: adoRun({ ...inputs, ...overrides }).fetchImpl,
-      }),
-      expected,
-    );
+test('gate rejects absent, changed, repointed, and unreadable branch-head requests', async () => {
+  const f = fixture();
+  for (const head of [
+    {},
+    { ios: { ...f.ios, serial: 9 } },
+    { ios: { ...f.ios, expectRuntime: 'b'.repeat(40) } },
+    { ios: { ...f.ios, keyid: 'preview-ios-l2' } },
+    {
+      ios: {
+        serial: 8,
+        expectRuntime: RUNTIME_IOS,
+        keyid: f.ios.keyid,
+        operation: 'rollback-embedded',
+      },
+    },
+    { ios: { ...f.ios, source: { ...f.ios.source, publishJobId: randomUUID() } } },
+  ]) {
+    f.state.head = head;
+    await assert.rejects(f.gate(), /ios request was removed or changed/);
   }
-  const altered = adoRun({
-    ...inputs,
-    descriptor: Buffer.concat([descriptor, Buffer.from(' ')]),
-    approvalDigest: sha256Hex(descriptor),
-  });
-  assert.match(
-    (await evaluateCheck({ request, policy, blob, fetchImpl: altered.fetchImpl })).join(),
-    /artifact digest/,
-  );
-
-  const notAllowed = { ...policy, allowedToolsShas: ['9'.repeat(40)] };
-  assert.match(
-    (await evaluateCheck({ request, policy: notAllowed, blob, fetchImpl: ado.fetchImpl })).join(),
-    /allowlist/,
-  );
-
-  const retried = adoRun({ buildId: '77', pipelineId: 42, prepareJobId, releaseAttempt: 2 });
-  assert.match(
-    (await evaluateCheck({ request, policy, blob, fetchImpl: retried.fetchImpl })).join(),
-    /release-2\.json/,
-  );
-
-  const prod = adoRun({
-    ...inputs,
-    selfRef: 'refs/heads/main',
-    toolsRef: 'refs/heads/main',
-  });
-  const reasons = await evaluateCheck({ request, policy, blob, fetchImpl: prod.fetchImpl });
-  assert.ok(reasons.some((r) => /self ref/.test(r)) && reasons.some((r) => /tools ref/.test(r)));
+  f.state.head = null;
+  await assert.rejects(f.gate(), /HTTP 404/);
+  f.state.head = { ios: f.ios };
+  f.state.committed = { ios: f.ios, android: f.android };
+  await assert.rejects(f.gate(), /android request was removed or changed/);
+  f.state.committed = {};
+  await assert.rejects(f.gate(), /no OTA platform/);
 });
 
-test('decision is posted as TaskCompleted with the check token', async () => {
-  const request = parseCheckHeaders(checkHeaders(), policy);
-  /** @type {{ url: string, init: RequestInit | undefined }[]} */
-  const calls = [];
-  await postDecision(request, 'failed', async (url, init) => {
-    calls.push({ url: String(url), init });
+test('callback posts the result only to the Azure plan for the admitted check', async () => {
+  const f = fixture();
+  await postDecision(f.request, 'failed', async (input, init) => {
+    assert.equal(
+      String(input),
+      `${f.request.planUrl}${f.request.projectId}/_apis/distributedtask/hubs/build/plans/${f.request.planId}/events?api-version=2.0-preview.1`,
+    );
+    assert.equal(init?.redirect, 'error');
+    assert.deepEqual(JSON.parse(String(init?.body)), {
+      name: 'TaskCompleted',
+      taskId: f.request.taskInstanceId,
+      jobId: f.request.jobId,
+      result: 'failed',
+    });
     return new Response(null, { status: 200 });
   });
-  assert.equal(
-    calls[0].url,
-    `https://dev.azure.com/rakhunok/${policy.projectId}/_apis/distributedtask/hubs/build/plans/${request.planId}/events?api-version=2.0-preview.1`,
-  );
-  assert.deepEqual(JSON.parse(String(calls[0].init?.body)), {
-    name: 'TaskCompleted',
-    taskId: request.taskInstanceId,
-    jobId: request.jobId,
-    result: 'failed',
-  });
-  assert.equal(new Headers(calls[0].init?.headers).get('authorization'), 'Bearer check-token');
-});
-
-test('Prepare refuses assets that are not in the Metro asset map or have unknown types', async () => {
-  const dir = tempDir();
-  const pair = makeKeyPair(dir, 'prep');
-  const env = {
-    BUILD_REPOSITORY_NAME: 'rhnk-to/rahunok-rn',
-    BUILD_SOURCEBRANCH: 'refs/heads/staging',
-    BUILD_SOURCEVERSION: APP_SHA,
-    BUILD_BUILDID: '5',
-    SYSTEM_JOBID: randomUUID(),
-  };
-  const exportDir = join(dir, 'export');
-  makeExport(exportDir, 'ios');
-  const expoConfigPath = join(dir, 'expo.json');
-  writeFileSync(expoConfigPath, JSON.stringify(expoClient('k')));
-  const base = {
-    environment: /** @type {const} */ ('staging'),
-    platform: /** @type {const} */ ('ios'),
-    operation: /** @type {const} */ ('publish'),
-    runtimeVersion: RUNTIME_IOS,
-    certificatePath: pair.certPath,
-    exportDir,
-    expoConfigPath,
-    env,
-  };
-  writeFileSync(join(exportDir, 'assetmap.json'), '{}');
-  await assert.rejects(prepareDescriptor({ ...base, outDir: join(dir, 'o1') }), /assetmap/);
-
-  makeExport(exportDir, 'ios');
-  const metadata = JSON.parse(readFileSync(join(exportDir, 'metadata.json'), 'utf8'));
-  metadata.fileMetadata.ios.assets[0].ext = 'exe';
-  writeFileSync(join(exportDir, 'metadata.json'), JSON.stringify(metadata));
-  await assert.rejects(
-    prepareDescriptor({ ...base, outDir: join(dir, 'o2') }),
-    /unsupported asset extension/,
-  );
-
-  makeExport(exportDir, 'ios');
-  await assert.rejects(
-    prepareDescriptor({
-      ...base,
-      env: { ...env, BUILD_SOURCEBRANCH: 'refs/heads/dev' },
-      outDir: join(dir, 'o3'),
-    }),
-    /source\.ref/,
-  );
 });

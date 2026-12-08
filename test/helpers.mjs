@@ -17,18 +17,10 @@ export const APP_SHA = '1'.repeat(40);
 export const TOOLS_SHA = '2'.repeat(40);
 export const ORIGIN = 'https://ota.letsrealtalk.com';
 export const STORAGE = 'https://rhnkotastg.blob.core.windows.net';
-export const APPROVER_ID = randomUUID();
-export const PLAN_ID = randomUUID();
-export const CHECK_SUITE_ID = randomUUID();
 export const CALLER_YAML = 'extends:\n  template: ado/ota-release.yml@tools\n';
 export const ADO_POLICY = {
   githubConnectionId: randomUUID(),
   callerSha256: sha256Hex(Buffer.from(CALLER_YAML)),
-  approverIds: [APPROVER_ID],
-  approvalChecks: [
-    { resourceId: randomUUID(), checkId: 17 },
-    { resourceId: randomUUID(), checkId: 18 },
-  ],
 };
 
 export function tempDir() {
@@ -216,12 +208,9 @@ export class BrokenBlob {
  * Прогон ADO: Run (self/tools) и timeline с успешным Prepare и стадией Release.
  * @param {{
  *   buildId: string, pipelineId: number, prepareJobId: string, releaseAttempt?: number,
- *   platform?: string, operation?: string, runtime?: string, environment?: string,
- *   selfRef?: string, toolsRef?: string, toolsSha?: string, appSha?: string,
- *   prepareResult?: string, republishBuildId?: string, republishPrepareJobId?: string,
- *   republishPublishJobId?: string, callerPath?: string, descriptorProducer?: string,
- *   descriptor?: Buffer, caller?: string, approvalStatus?: string, approver?: string,
- *   approvalResource?: string, approvalDigest?: string, planId?: string,
+ *   platform?: string, selfRef?: string, toolsRef?: string, toolsSha?: string, appSha?: string,
+ *   prepareResult?: string, callerPath?: string, descriptorProducer?: string, legacy?: boolean,
+ *   descriptor?: Buffer, caller?: string, requests?: Record<string, unknown>,
  * }} options
  */
 export function adoRun({
@@ -230,27 +219,19 @@ export function adoRun({
   prepareJobId,
   releaseAttempt = 1,
   platform = 'ios',
-  operation = 'publish',
-  runtime = RUNTIME_IOS,
-  environment = 'staging',
+  legacy = false,
   selfRef = 'refs/heads/staging',
   toolsRef = 'refs/heads/staging',
   toolsSha = TOOLS_SHA,
   appSha = APP_SHA,
   prepareResult = 'succeeded',
-  republishBuildId,
-  republishPrepareJobId,
-  republishPublishJobId,
   callerPath = 'azure-pipelines/ota-signed.yml',
   descriptorProducer = prepareJobId,
   descriptor,
   caller = CALLER_YAML,
-  approvalStatus = 'approved',
-  approver = APPROVER_ID,
-  approvalResource,
-  approvalDigest = descriptor ? sha256Hex(descriptor) : '',
-  planId = PLAN_ID,
+  requests = {},
 }) {
+  const head = { requests: structuredClone(requests) };
   const run = {
     id: Number(buildId),
     pipeline: { id: pipelineId, revision: 7 },
@@ -263,15 +244,6 @@ export function adoRun({
           version: toolsSha,
         },
       },
-    },
-    templateParameters: {
-      environment,
-      platform,
-      operation,
-      expectRuntime: runtime,
-      ...(republishBuildId ? { republishBuildId } : {}),
-      ...(republishPrepareJobId ? { republishPrepareJobId } : {}),
-      ...(republishPublishJobId ? { republishPublishJobId } : {}),
     },
   };
   const timeline = {
@@ -290,13 +262,13 @@ export function adoRun({
         id: 'phase-prepare',
         parentId: 'stage-prepare',
         type: 'Phase',
-        identifier: 'prepare.prepare',
+        identifier: legacy ? 'prepare.prepare' : `prepare.prepare_${platform}`,
       },
       {
         id: prepareJobId,
         parentId: 'phase-prepare',
         type: 'Job',
-        identifier: 'prepare.prepare.__default',
+        identifier: legacy ? 'prepare.prepare.__default' : `prepare.prepare_${platform}.__default`,
         attempt: 1,
         name: 'Prepare',
         state: 'completed',
@@ -312,31 +284,6 @@ export function adoRun({
       },
     ],
   };
-  const checkpoint = {
-    id: randomUUID(),
-    type: 'Checkpoint',
-    parentId: 'stage-release',
-    attempt: releaseAttempt,
-  };
-  timeline.records.push(checkpoint);
-  const checkRuns = ADO_POLICY.approvalChecks.map(({ resourceId, checkId }) => {
-    const id = randomUUID();
-    timeline.records.push({
-      id,
-      parentId: checkpoint.id,
-      type: 'Checkpoint.Approval',
-      state: 'completed',
-      result: 'succeeded',
-    });
-    return {
-      id,
-      status: approvalStatus,
-      checkConfigurationRef: {
-        id: checkId,
-        resource: { type: 'endpoint', id: approvalResource ?? resourceId },
-      },
-    };
-  });
   const [prepare, preparePhase, prepareJob] = timeline.records;
   prepare.id = randomUUID();
   preparePhase.id = randomUUID();
@@ -344,7 +291,6 @@ export function adoRun({
   prepareJob.parentId = preparePhase.id;
   const release = timeline.records[3];
   release.id = randomUUID();
-  checkpoint.parentId = release.id;
   const artifactSources = new Map();
   /** @type {Map<string, Record<string, Uint8Array>>} */
   const artifacts = new Map();
@@ -388,7 +334,11 @@ export function adoRun({
     prepareJob.attempt = prepare.attempt;
   };
   /** @param {string} jobId @param {unknown} outcome @param {string} [phase] */
-  const recordPublication = (jobId, outcome, phase = 'release.publish') => {
+  const recordPublication = (
+    jobId,
+    outcome,
+    phase = legacy ? 'release.publish' : `release.publish_${platform}`,
+  ) => {
     // ADO timeline REST example: Build → Build.Job1 → Build.Job1.__default.
     // https://github.com/abdelrahman-eladwy/scanproof/blob/ac13603f6949bf15964f186299caae97de1b909f/tests/fixtures/azure-real/azure-sdk/7003618/timeline.json
     const phaseId = randomUUID();
@@ -406,13 +356,10 @@ export function adoRun({
     artifacts.set(name, { 'outcome.json': Buffer.from(JSON.stringify(outcome)) });
     artifactSources.set(name, jobId);
   };
-  /** @type {string[]} */
-  const calls = [];
   /** @type {typeof fetch} */
   const fetchImpl = async (input, init) => {
     const url = new URL(String(input));
     const pathname = url.pathname;
-    calls.push(url.href);
     const runPath = `/pipelines/${pipelineId}/runs/${buildId}`;
     if (pathname.endsWith(`/build/definitions/${pipelineId}`)) {
       if (url.searchParams.get('revision') !== '7') return new Response(null, { status: 400 });
@@ -445,46 +392,22 @@ export function adoRun({
       const records = history.get(pathname.split('/').at(-1) ?? '');
       return records ? Response.json({ records }) : new Response(null, { status: 404 });
     }
-    if (pathname.endsWith(`/build/builds/${buildId}`)) {
-      return Response.json({
-        id: Number(buildId),
-        definition: { id: pipelineId },
-        orchestrationPlan: { planId },
-        requestedFor: { id: 'trigger-account' },
-      });
-    }
-    if (
-      pathname.endsWith('/sourceProviders/GitHub/filecontents') &&
-      url.searchParams.get('commitOrBranch') === appSha
-    )
-      return new Response(caller);
-    if (pathname.endsWith(`/checks/runs/${CHECK_SUITE_ID}`))
-      return Response.json({
-        id: CHECK_SUITE_ID,
-        context: { PlanId: planId, 'Pipeline.Id': Number(buildId) },
-        checkRuns,
-      });
-    const check = checkRuns.find(({ id }) => pathname.endsWith(`/approvals/${id}`));
-    if (check) {
-      return Response.json({
-        id: check.id,
-        status: approvalStatus,
-        steps: [
-          {
-            status: approvalStatus,
-            actualApprover: { id: approver },
-            comment: `descriptor-sha256=${approvalDigest}`,
-          },
-        ],
-      });
+    if (pathname.endsWith('/sourceProviders/GitHub/filecontents')) {
+      const version = url.searchParams.get('commitOrBranch');
+      if (url.searchParams.get('path') === '/ota-release/staging.json') {
+        if (version === appSha) return Response.json(requests);
+        if (version === 'refs/heads/staging') return Response.json(head.requests);
+      } else if (version === appSha) {
+        return new Response(caller);
+      }
     }
     return new Response('not found', { status: 404 });
   };
   return {
     run,
     timeline,
+    head,
     fetchImpl,
-    calls,
     recordPublication,
     retryRelease,
     retryPrepare,

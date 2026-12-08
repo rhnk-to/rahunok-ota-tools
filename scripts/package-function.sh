@@ -7,8 +7,7 @@ set -euo pipefail
 
 APP="${1:-}"
 OUT="${2:-}"
-[[ "$APP" == server || "$APP" == gate ]] || { echo "usage: $0 server|gate <out.zip>" >&2; exit 2; }
-[[ -n "$OUT" ]] || { echo "usage: $0 server|gate <out.zip>" >&2; exit 2; }
+[[ ( "$APP" == server || "$APP" == gate ) && -n "$OUT" ]] || { echo "usage: $0 server|gate <out.zip>" >&2; exit 2; }
 
 OTA="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 STAGE="$(mktemp -d)"
@@ -19,7 +18,7 @@ cp -R "$OTA/lib" "$STAGE/lib"
 cp -R "$OTA/$APP/src" "$STAGE/$APP/src"
 cp "$OTA/$APP/host.json" "$STAGE/host.json"
 cp "$OTA/package-lock.json" "$STAGE/package-lock.json"
-# package.json пакета: тот же lock, main — точка входа приложения.
+# package.json пакета: тот же lock, main — точка входа выбранного приложения.
 node -e '
   const pkg = require(process.argv[1]);
   pkg.main = `${process.argv[2]}/src/index.mjs`;

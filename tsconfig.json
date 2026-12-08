@@ -11,5 +11,5 @@
     "strict": true,
     "skipLibCheck": true
   },
-  "include": ["lib/**/*.mjs", "server/src/**/*.mjs", "gate/src/**/*.mjs", "publisher/**/*.mjs"]
+  "include": ["gate/src/**/*.mjs", "lib/**/*.mjs", "publisher/**/*.mjs", "server/src/**/*.mjs"]
 }

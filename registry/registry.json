@@ -11,9 +11,7 @@
         "appRepository": "rhnk-to/rahunok-rn",
         "toolsRepository": "rhnk-to/rahunok-ota-tools",
         "githubConnectionId": "",
-        "callerSha256": "",
-        "approverIds": [],
-        "approvalChecks": []
+        "callerSha256": ""
       }
     },
     "production": {
@@ -26,9 +24,7 @@
         "appRepository": "rhnk-to/rahunok-rn",
         "toolsRepository": "rhnk-to/rahunok-ota-tools",
         "githubConnectionId": "",
-        "callerSha256": "",
-        "approverIds": [],
-        "approvalChecks": []
+        "callerSha256": ""
       }
     }
   },

@@ -1,13 +1,9 @@
 // @ts-check
-// Gate-приложение среды: POST /check принимает вызов ADO check (ключ функции в настройке
-// check), ставит его в очередь и сразу отвечает 200; очередь оценивает и отправляет
-// решение в ADO. Identity gate читает только контейнер approvals OTA-аккаунта.
+// Azure Functions HTTP check → host queue → ADO callback. No OTA data access.
 
 import { app, output } from '@azure/functions';
 
-import { BlobClient } from '../../lib/blob.mjs';
 import { isEnvironment } from '../../lib/contract.mjs';
-import { STORAGE_RESOURCE, managedIdentityToken } from '../../lib/tokens.mjs';
 import { evaluateCheck, parseCheckHeaders, postDecision, validateCheck } from './gate.mjs';
 
 /** @param {string} name */
@@ -32,8 +28,6 @@ const policy = {
     toolsRepository: setting('OTA_TOOLS_REPOSITORY'),
     githubConnectionId: process.env.OTA_GITHUB_CONNECTION_ID ?? '',
     callerSha256: process.env.OTA_CALLER_SHA256 ?? '',
-    approverIds: JSON.parse(process.env.OTA_ADO_APPROVER_IDS || '[]'),
-    approvalChecks: JSON.parse(process.env.OTA_ADO_APPROVAL_CHECKS || '[]'),
   },
   // Разрешённые SHA tools repo задаёт владелец вне app YAML; смена — изменение политики.
   allowedToolsShas: (process.env.OTA_ALLOWED_TOOLS_SHAS ?? '')
@@ -41,14 +35,6 @@ const policy = {
     .map((s) => s.trim())
     .filter((s) => /^[0-9a-f]{40}$/.test(s)),
 };
-
-const blob = new BlobClient({
-  accountUrl: setting('OTA_STORAGE_ACCOUNT_URL'),
-  getToken: managedIdentityToken({
-    resource: STORAGE_RESOURCE,
-    clientId: setting('OTA_IDENTITY_CLIENT_ID'),
-  }),
-});
 
 const queue = output.storageQueue({ queueName: 'gate-checks', connection: 'GateQueue' });
 
@@ -75,16 +61,17 @@ app.storageQueue('evaluate', {
   connection: 'GateQueue',
   handler: async (message, context) => {
     const check = validateCheck(message, policy);
-    let reasons;
+    let result;
     try {
-      reasons = await evaluateCheck({ request: check, policy, blob });
+      await evaluateCheck({ request: check, policy });
+      result = /** @type {const} */ ('succeeded');
     } catch (error) {
-      reasons = [`evaluation failed: ${error instanceof Error ? error.message : error}`];
+      context.warn(
+        `gate: run ${check.buildId} refused: ${error instanceof Error ? error.message : 'evaluation failed'}`,
+      );
+      result = /** @type {const} */ ('failed');
     }
-    const result = reasons.length ? 'failed' : 'succeeded';
-    context.log(
-      `gate: run ${check.buildId} ${result}${reasons.length ? `: ${reasons.join('; ')}` : ''}`,
-    );
+    context.log(`gate: run ${check.buildId} ${result}`);
     await postDecision(check, result);
   },
 });
