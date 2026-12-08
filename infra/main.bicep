@@ -415,8 +415,10 @@ module gate 'modules/function-app.bicep' = {
       OTA_TOOLS_REPOSITORY: toolsRepository
       OTA_GITHUB_CONNECTION_ID: githubConnectionId
       OTA_CALLER_SHA256: callerSha256
-      OTA_ADO_APPROVER_IDS: string(adoApproverIds)
-      OTA_ADO_APPROVAL_CHECKS: string(adoApprovalChecks)
+      // Ведущий пробел: ARM вычисляет строковое значение параметра модуля, начинающееся с '[',
+      // как выражение ('[]' → InvalidTemplate). JSON.parse в gate пробел игнорирует.
+      OTA_ADO_APPROVER_IDS: ' ${string(adoApproverIds)}'
+      OTA_ADO_APPROVAL_CHECKS: ' ${string(adoApprovalChecks)}'
       OTA_ALLOWED_TOOLS_SHAS: allowedToolsShas
       GateQueue__queueServiceUri: 'https://${hosts[1].name}.queue.${az.environment().suffixes.storage}'
       GateQueue__credential: 'managedidentity'
