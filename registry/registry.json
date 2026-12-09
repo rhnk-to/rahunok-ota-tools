@@ -20,11 +20,11 @@
       "ado": {
         "organizationUrl": "https://dev.azure.com/rakhunok/",
         "project": "rahunok-rn",
-        "pipelineId": 0,
+        "pipelineId": 7,
         "appRepository": "rhnk-to/rahunok-rn",
         "toolsRepository": "rhnk-to/rahunok-ota-tools",
-        "githubConnectionId": "",
-        "callerSha256": ""
+        "githubConnectionId": "c5567e3b-5972-4458-a5ad-927c0e6e9271",
+        "callerSha256": "7813a5d49b4bec47187e47d0376b6551b1099a62e16928b0bd33c807399a40f5"
       }
     }
   },
