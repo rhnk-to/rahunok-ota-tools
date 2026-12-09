@@ -54,6 +54,32 @@
       "spkiSha256": "e2fe5cb7925b4b41a9feb309adaea072543cc03c1bc3d305c02fc55080f72f79",
       "notAfter": "2031-12-08T10:39:07.000Z",
       "nativeArtifact": "android-release run 153 (android-20261208.1), APK versionCode 1"
+    },
+    {
+      "environment": "production",
+      "channel": "production",
+      "runtimeVersion": "72dad1e355bd6381661403b3fd786c33d485b710",
+      "platform": "ios",
+      "keyid": "production-ios-l1",
+      "vaultKeyId": "https://kv-rhnkota-prod.vault.azure.net/keys/ota-production-ios-l1/a501ab44d8c449f89a6f76e743683c30",
+      "certificate": "certs/production-ios-l1.crt",
+      "certificateSha256": "343679440eda7561dc9e768ce02d6000fd4d09ae4a25a0c963e5b097b95e8f93",
+      "spkiSha256": "39ef27cb96bbe529aec4f3503bf0e2cb6c3bef8d1c9c0395c3a47b6543605411",
+      "notAfter": "2031-12-09T04:21:57.000Z",
+      "nativeArtifact": "ios-release run 248, build 50"
+    },
+    {
+      "environment": "production",
+      "channel": "production",
+      "runtimeVersion": "c0d846fb649d2cbee59307c2e0d6b7cdfb4a8978",
+      "platform": "android",
+      "keyid": "production-android-l1",
+      "vaultKeyId": "https://kv-rhnkota-prod.vault.azure.net/keys/ota-production-android-l1/c4da4b983643425db318066359fed61f",
+      "certificate": "certs/production-android-l1.crt",
+      "certificateSha256": "a9595252c0bdba3ba96e76a5f7d1d35af92fb0a79aa8d9d27969874c942cc68a",
+      "spkiSha256": "81f63232d7ac17ab0db0a255939abccedfc785fc880ff42c90358bcaf4418ab3",
+      "notAfter": "2031-12-09T04:22:01.000Z",
+      "nativeArtifact": "android-release run 260, AAB versionCode 51"
     }
   ]
 }
