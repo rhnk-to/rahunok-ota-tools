@@ -1,0 +1,66 @@
+# Проверка кода OTA на каждом PR и push в staging и main. Публичный репозиторий:
+# только GitHub-hosted раннер, без секретов, без pull_request_target, права только на чтение.
+name: ci
+
+on:
+  pull_request:
+    branches: [staging, main]
+  push:
+    branches: [staging, main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          package-manager-cache: false
+
+      - name: npm ci
+        run: npm ci --ignore-scripts --no-audit --no-fund
+
+      - name: typecheck
+        run: npm run typecheck
+
+      - name: test
+        run: npm test
+
+      - name: registry
+        run: >-
+          node --input-type=module -e "import { loadRegistry } from './lib/registry.mjs';
+          const r = await loadRegistry('registry/registry.json');
+          console.log('registry ok:', r.keys.length, 'keys')"
+
+      # Bicep CLI v0.49.2 закреплён по байтам. SHA-256 сверен с полем digest ассета
+      # bicep-linux-x64 в официальном релизе:
+      #   gh api repos/Azure/bicep/releases/tags/v0.49.2 \
+      #     --jq '.assets[] | select(.name=="bicep-linux-x64") | .digest'
+      # (отдельного файла .sha256 в релизе нет).
+      - name: bicep build
+        env:
+          BICEP_URL: https://github.com/Azure/bicep/releases/download/v0.49.2/bicep-linux-x64
+          BICEP_SHA256: 0ab9de90c2493f206f8281bae74f9ee2d5ed3605548dab1adf41fef185e1f7c5
+        run: |
+          bin="$RUNNER_TEMP/bicep"
+          curl -fsSL --retry 3 -o "$bin" "$BICEP_URL"
+          echo "$BICEP_SHA256  $bin" | sha256sum -c -
+          chmod +x "$bin"
+          "$bin" --version
+          "$bin" build infra/main.bicep --stdout >/dev/null
+
+      - name: shell syntax
+        run: |
+          for f in scripts/*.sh; do bash -n "$f"; done

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Пакет развёртывания Function (Flex Consumption, Node 22) из этого каталога:
-#   ota/scripts/package-function.sh server|gate <out.zip>
+#   scripts/package-function.sh server|gate <out.zip>
 # В пакет — только код приложения, общий lib/ и production-зависимости (npm ci --omit=dev).
 # Деплой — отдельной учёткой (не sign/write connections), см. docs/deploy/ota-self-hosted-runbook.md.
 set -euo pipefail
